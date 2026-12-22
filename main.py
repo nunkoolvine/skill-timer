@@ -1,0 +1,755 @@
+"""설치기 타이머: 키를 누르면 타이머가 (재)시작되고, 0초가 되면 스킬 이름을 읽어준다.
+
+키 입력은 Raw Input 으로 감지만 한다. 훅을 걸지 않으므로 키를 막거나 늦출 수 없고,
+키를 대신 입력하는 코드도 없다.
+"""
+
+import base64
+import ctypes
+import hashlib
+import json
+import math
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import winsound
+from ctypes import wintypes
+from tkinter import messagebox, ttk
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+SOUND_DIR = os.path.join(APP_DIR, "sounds")
+TARGET_WND_TITLE = "MapleStory"
+VOICE_RATE = 1  # 말 속도 (-10 ~ 10)
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+# =========================================================
+# Raw Input (감지 전용)
+# =========================================================
+
+WM_INPUT = 0x00FF
+RID_INPUT = 0x10000003
+RIDEV_INPUTSINK = 0x00000100  # 다른 창이 활성이어도 수신
+RIM_TYPEKEYBOARD = 1
+RI_KEY_BREAK = 1
+RI_KEY_E0 = 2
+HWND_MESSAGE = -3
+
+WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [
+        ("usUsagePage", wintypes.USHORT),
+        ("usUsage", wintypes.USHORT),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTarget", wintypes.HWND),
+    ]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [
+        ("dwType", wintypes.DWORD),
+        ("dwSize", wintypes.DWORD),
+        ("hDevice", wintypes.HANDLE),
+        ("wParam", wintypes.WPARAM),
+    ]
+
+
+class RAWKEYBOARD(ctypes.Structure):
+    _fields_ = [
+        ("MakeCode", wintypes.USHORT),
+        ("Flags", wintypes.USHORT),
+        ("Reserved", wintypes.USHORT),
+        ("VKey", wintypes.USHORT),
+        ("Message", wintypes.UINT),
+        ("ExtraInformation", wintypes.ULONG),
+    ]
+
+
+class RAWINPUT(ctypes.Structure):
+    _fields_ = [
+        ("header", RAWINPUTHEADER),
+        ("keyboard", RAWKEYBOARD),
+        ("_pad", ctypes.c_byte * 64),
+    ]
+
+
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+user32.RegisterClassW.restype = wintypes.ATOM
+user32.CreateWindowExW.argtypes = [
+    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wintypes.HWND, wintypes.HANDLE, wintypes.HINSTANCE, wintypes.LPVOID,
+]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DefWindowProcW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+]
+user32.DefWindowProcW.restype = ctypes.c_ssize_t
+user32.RegisterRawInputDevices.argtypes = [
+    ctypes.POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT
+]
+user32.RegisterRawInputDevices.restype = wintypes.BOOL
+user32.GetRawInputData.argtypes = [
+    wintypes.HANDLE, wintypes.UINT, wintypes.LPVOID,
+    ctypes.POINTER(wintypes.UINT), wintypes.UINT,
+]
+user32.GetRawInputData.restype = wintypes.UINT
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+shell32.ShellExecuteW.argtypes = [
+    wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+    wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+]
+shell32.ShellExecuteW.restype = ctypes.c_ssize_t
+
+
+class KeyListener(threading.Thread):
+    """키를 새로 누를 때마다 on_press(key_id) 호출. 꾹 누를 때의 자동 반복은 무시."""
+
+    # 떼는 신호를 놓쳐도 이 시간이 지나면 새로 누른 것으로 본다 (자동 반복 최대 지연 1초)
+    REPEAT_GAP = 1.1
+
+    def __init__(self, on_press):
+        super().__init__(daemon=True)
+        self.on_press = on_press
+        self.error = None
+        self.ready = threading.Event()
+        self._last_down = {}
+
+    def run(self):
+        try:
+            self._setup()
+        except OSError as e:
+            self.error = e
+            return
+        finally:
+            self.ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _setup(self):
+        self._proc = WNDPROC(self._wndproc)  # GC 방지용 참조
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._proc
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = "VineLabSkillTimerInput"
+        if not user32.RegisterClassW(ctypes.byref(wc)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        hwnd = user32.CreateWindowExW(
+            0, wc.lpszClassName, None, 0, 0, 0, 0, 0,
+            HWND_MESSAGE, None, wc.hInstance, None,
+        )
+        if not hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        dev = RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, hwnd)  # 키보드
+        if not user32.RegisterRawInputDevices(
+            ctypes.byref(dev), 1, ctypes.sizeof(dev)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _wndproc(self, hwnd, message, wparam, lparam):
+        if message == WM_INPUT:
+            try:
+                self._handle(lparam)
+            except Exception as e:
+                if sys.stderr:
+                    print(f"[ERROR] 키 처리: {e!r}", file=sys.stderr)
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _handle(self, lparam):
+        raw = RAWINPUT()
+        size = wintypes.UINT(ctypes.sizeof(raw))
+        got = user32.GetRawInputData(
+            lparam, RID_INPUT, ctypes.byref(raw), ctypes.byref(size),
+            ctypes.sizeof(RAWINPUTHEADER),
+        )
+        if got == 0xFFFFFFFF or raw.header.dwType != RIM_TYPEKEYBOARD:
+            return
+        kb = raw.keyboard
+        if kb.VKey == 0 or kb.VKey >= 0xFF:
+            return
+        key = make_key_id(kb.VKey, kb.MakeCode, bool(kb.Flags & RI_KEY_E0))
+        if kb.Flags & RI_KEY_BREAK:
+            self._last_down.pop(key, None)
+            return
+        now = time.monotonic()
+        last = self._last_down.get(key)
+        self._last_down[key] = now
+        if last is None or now - last > self.REPEAT_GAP:
+            self.on_press(key)
+
+
+# =========================================================
+# 키 이름
+# =========================================================
+
+
+def make_key_id(vk, scan, e0):
+    """좌우 Shift/Ctrl/Alt 를 구분한 VK 코드."""
+    if vk == 0x10:
+        return 0xA1 if scan == 0x36 else 0xA0
+    if vk == 0x11:
+        return 0xA3 if e0 else 0xA2
+    if vk == 0x12:
+        return 0xA5 if e0 else 0xA4
+    return vk
+
+
+KEY_NAMES = {
+    0x08: "Backspace", 0x09: "Tab", 0x0C: "Num5(NumLock 꺼짐)", 0x0D: "Enter",
+    0x13: "Pause", 0x14: "CapsLock", 0x15: "한/영", 0x19: "한자", 0x1B: "Esc",
+    0x20: "Space", 0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
+    0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2C: "PrtSc", 0x2D: "Ins",
+    0x2E: "Del", 0x5B: "왼쪽 Win", 0x5C: "오른쪽 Win", 0x5D: "메뉴",
+    0x6A: "Num*", 0x6B: "Num+", 0x6D: "Num-", 0x6E: "Num.", 0x6F: "Num/",
+    0x90: "NumLock", 0x91: "ScrLk",
+    0xA0: "왼쪽 Shift", 0xA1: "오른쪽 Shift", 0xA2: "왼쪽 Ctrl",
+    0xA3: "오른쪽 Ctrl", 0xA4: "왼쪽 Alt", 0xA5: "오른쪽 Alt",
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
+    0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
+
+
+def key_name(key):
+    if key is None:
+        return "키 지정"
+    if key in KEY_NAMES:
+        return KEY_NAMES[key]
+    if 0x30 <= key <= 0x39 or 0x41 <= key <= 0x5A:
+        return chr(key)
+    if 0x60 <= key <= 0x69:
+        return f"Num{key - 0x60}"
+    if 0x70 <= key <= 0x87:
+        return f"F{key - 0x6F}"
+    return f"키 {key}"
+
+
+def is_maple_active():
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), buf, 256)
+    return buf.value == TARGET_WND_TITLE
+
+
+# =========================================================
+# 음성
+# =========================================================
+
+# 작업 목록은 환경 변수(JSON)로 넘긴다. 입력한 이름이 명령으로 해석될 일이 없다.
+SYNTH_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {
+    Add-Type -AssemblyName System.Speech
+    $job = $env:SKILL_TIMER_JOB | ConvertFrom-Json
+    $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    $v = $s.GetInstalledVoices() | Where-Object {
+        $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'ko-KR' } | Select-Object -First 1
+    if (-not $v) { throw 'Windows 한국어 음성이 설치되어 있지 않습니다.' }
+    $s.SelectVoice($v.VoiceInfo.Name)
+    $s.Rate = $job.rate
+    $s.Volume = 100
+    foreach ($i in $job.items) {
+        $s.SetOutputToWaveFile($i.path)
+        $s.Speak([string]$i.text)
+        $s.SetOutputToNull()
+    }
+    $s.Dispose()
+} catch {
+    [Console]::Out.Write($_.Exception.Message)
+    exit 1
+}
+"""
+
+
+def sound_path(text):
+    digest = hashlib.sha1(f"{VOICE_RATE}|{text}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(SOUND_DIR, f"{digest}.wav")
+
+
+def synthesize(texts):
+    """아직 없는 음성만 만든다. 실패하면 RuntimeError."""
+    missing = [t for t in dict.fromkeys(texts) if not os.path.exists(sound_path(t))]
+    if not missing:
+        return
+    os.makedirs(SOUND_DIR, exist_ok=True)
+    # 임시 이름으로 만든 뒤 바꿔서, 중간에 실패한 파일이 완성본으로 남지 않게 한다
+    items = [{"text": t, "path": sound_path(t) + ".tmp"} for t in missing]
+    env = dict(os.environ)
+    env["SKILL_TIMER_JOB"] = json.dumps({"rate": VOICE_RATE, "items": items})
+    encoded = base64.b64encode(SYNTH_SCRIPT.encode("utf-16-le")).decode("ascii")
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-EncodedCommand", encoded],
+            env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=120, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if r.returncode != 0:
+            message = r.stdout.decode("utf-8", "replace").strip()
+            raise RuntimeError(message or f"PowerShell 오류 코드 {r.returncode}")
+        for item in items:
+            os.replace(item["path"], item["path"][: -len(".tmp")])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e)) from e
+    finally:
+        for item in items:
+            if os.path.exists(item["path"]):
+                os.remove(item["path"])
+
+
+class Player(threading.Thread):
+    """음성을 차례로 재생. 동시에 끝난 타이머도 서로 끊지 않는다."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self._queue = queue.Queue()
+
+    def play(self, path):
+        self._queue.put(path)
+
+    def clear(self):
+        try:
+            while True:
+                self._queue.get_nowait()
+        except queue.Empty:
+            pass
+
+    def run(self):
+        while True:
+            path = self._queue.get()
+            try:
+                winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+            except RuntimeError:
+                winsound.MessageBeep()
+
+
+# =========================================================
+# 타이머 (UI 와 별도 스레드: 창을 끌고 있어도 제때 울린다)
+# =========================================================
+
+
+class Engine(threading.Thread):
+    def __init__(self, play):
+        super().__init__(daemon=True)
+        self._play = play
+        self._lock = threading.Lock()
+        self._skills = []
+        self._deadlines = []
+        self._maple_only = True
+        self.running = False
+
+    def start_timers(self, skills, maple_only):
+        with self._lock:
+            self._skills = [dict(s) for s in skills]
+            self._deadlines = [None] * len(skills)
+            self._maple_only = maple_only
+            self.running = True
+
+    def stop_timers(self):
+        with self._lock:
+            self.running = False
+            self._deadlines = [None] * len(self._skills)
+
+    def on_key(self, key):
+        with self._lock:
+            if not self.running:
+                return
+            hits = [i for i, s in enumerate(self._skills) if s["key"] == key]
+            if not hits or (self._maple_only and not is_maple_active()):
+                return
+            now = time.monotonic()
+            for i in hits:
+                self._deadlines[i] = now + self._skills[i]["seconds"]
+
+    def remaining(self):
+        """스킬별 남은 초. 돌고 있지 않으면 None."""
+        now = time.monotonic()
+        with self._lock:
+            return [None if d is None else max(0.0, d - now) for d in self._deadlines]
+
+    def run(self):
+        while True:
+            time.sleep(0.02)
+            now = time.monotonic()
+            with self._lock:
+                for i, d in enumerate(self._deadlines):
+                    if d is not None and now >= d:
+                        self._deadlines[i] = None
+                        self._play(sound_path(self._skills[i]["name"]))
+
+
+# =========================================================
+# 설정 파일
+# =========================================================
+
+DEFAULT_CONFIG = {
+    "maple_only": True,
+    "skills": [
+        {"key": None, "name": "야누스", "seconds": None},
+        {"key": None, "name": "에르다 파운틴", "seconds": None},
+        {"key": None, "name": "메일스트롬", "seconds": None},
+    ],
+}
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        skills = [
+            {"key": int(s["key"]), "name": str(s["name"]), "seconds": float(s["seconds"])}
+            for s in data["skills"]
+        ]
+        return {"maple_only": bool(data["maple_only"]), "skills": skills}, True
+    except FileNotFoundError:
+        return DEFAULT_CONFIG, False
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        messagebox.showwarning("설정", f"설정 파일을 읽지 못해 기본값으로 엽니다.\n{e}")
+        return DEFAULT_CONFIG, False
+
+
+def save_config(config):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# =========================================================
+# UI
+# =========================================================
+
+
+class Row:
+    def __init__(self, app, skill):
+        self.app = app
+        self.key = skill["key"]
+        self.name = tk.StringVar(value=skill["name"])
+        sec = skill["seconds"]
+        self.seconds = tk.StringVar(value="" if sec is None else f"{sec:g}")
+        parent = app.table
+        self.key_btn = ttk.Button(
+            parent, text=key_name(self.key), width=14,
+            command=lambda: app.capture_key(self),
+        )
+        self.name_entry = ttk.Entry(parent, textvariable=self.name, width=20)
+        self.sec_entry = ttk.Entry(
+            parent, textvariable=self.seconds, width=8, justify="right"
+        )
+        self.left = ttk.Label(
+            parent, text="-", width=7, anchor="e", font=("맑은 고딕", 14, "bold")
+        )
+        self.play_btn = ttk.Button(
+            parent, text="듣기", width=5, command=lambda: app.preview(self)
+        )
+        self.del_btn = ttk.Button(
+            parent, text="삭제", width=5, command=lambda: app.remove_row(self)
+        )
+        self.widgets = [
+            self.key_btn, self.name_entry, self.sec_entry,
+            self.left, self.play_btn, self.del_btn,
+        ]
+        self.name.trace_add("write", lambda *_: app.mark_dirty())
+        self.seconds.trace_add("write", lambda *_: app.mark_dirty())
+
+    def place(self, index):
+        for col, w in enumerate(self.widgets):
+            w.grid(row=index + 1, column=col, padx=4, pady=3, sticky="ew")
+
+    def destroy(self):
+        for w in self.widgets:
+            w.destroy()
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.rows = []
+        self.saved = None  # 저장된 설정. 바꾼 내용이 있으면 None
+        self.busy = False
+        self.capture = None  # (행, 안내 창)
+        self.ui_queue = queue.Queue()  # 다른 스레드 → UI
+
+        self.player = Player()
+        self.engine = Engine(self.player.play)
+        self.listener = KeyListener(self._on_key)
+
+        root.title("설치기 타이머")
+        root.resizable(False, False)
+        body = ttk.Frame(root, padding=12)
+        body.pack()
+
+        self.table = ttk.Frame(body)
+        self.table.pack(fill="x")
+        for col, text in enumerate(["키", "스킬 이름 (읽어줄 말)", "초", "남은 시간"]):
+            ttk.Label(self.table, text=text).grid(row=0, column=col, padx=4)
+
+        opts = ttk.Frame(body)
+        opts.pack(fill="x", pady=(8, 0))
+        self.add_btn = ttk.Button(opts, text="+ 스킬 추가", command=self.add_blank_row)
+        self.add_btn.pack(side="left")
+        self.maple_only = tk.BooleanVar()
+        self.maple_chk = ttk.Checkbutton(
+            opts, text="메이플 창이 활성일 때만 감지",
+            variable=self.maple_only, command=self.mark_dirty,
+        )
+        self.maple_chk.pack(side="right")
+
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(10, 0))
+        self.save_btn = ttk.Button(actions, text="저장", command=self.save)
+        self.save_btn.pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=5)
+        self.start_btn = ttk.Button(actions, text="시작", command=self.toggle)
+        self.start_btn.pack(side="left", expand=True, fill="x", padx=(4, 0), ipady=5)
+
+        self.status = tk.StringVar()
+        ttk.Label(body, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+
+        config, from_file = load_config()
+        self.maple_only.set(config["maple_only"])
+        for s in config["skills"]:
+            self.rows.append(Row(self, s))
+        self.layout_rows()
+        if from_file and config["skills"] and all(
+            os.path.exists(sound_path(s["name"])) for s in config["skills"]
+        ):
+            self.saved = config
+            self.status.set("저장된 설정을 불러왔습니다. 시작을 누르세요.")
+        else:
+            self.status.set("키와 초를 넣고 저장을 누르세요.")
+
+        self.player.start()
+        self.engine.start()
+        self.listener.start()
+        self.listener.ready.wait(5)
+        if self.listener.error:
+            messagebox.showerror("키 감지", f"키 감지를 켜지 못했습니다.\n{self.listener.error}")
+        self.refresh_state()
+        self.tick()
+
+    # ----- 행 -----
+
+    def layout_rows(self):
+        for i, row in enumerate(self.rows):
+            row.place(i)
+
+    def add_blank_row(self):
+        self.rows.append(Row(self, {"key": None, "name": "", "seconds": None}))
+        self.layout_rows()
+        self.mark_dirty()
+
+    def remove_row(self, row):
+        self.rows.remove(row)
+        row.destroy()
+        self.layout_rows()
+        self.mark_dirty()
+
+    def mark_dirty(self):
+        self.saved = None
+        self.status.set("바뀐 내용이 있습니다. 저장해야 시작할 수 있습니다.")
+        self.refresh_state()
+
+    def refresh_state(self):
+        running = self.engine.running
+        edit = "disabled" if running or self.busy else "normal"
+        for row in self.rows:
+            for w in (row.key_btn, row.name_entry, row.sec_entry, row.del_btn):
+                w.configure(state=edit)
+            has_sound = os.path.exists(sound_path(row.name.get().strip()))
+            row.play_btn.configure(state="normal" if has_sound else "disabled")
+        for w in (self.add_btn, self.maple_chk, self.save_btn):
+            w.configure(state=edit)
+        can_start = running or (
+            self.saved is not None and not self.busy and not self.listener.error
+        )
+        self.start_btn.configure(
+            text="정지" if running else "시작",
+            state="normal" if can_start else "disabled",
+        )
+
+    # ----- 키 지정 -----
+
+    def capture_key(self, row):
+        if self.capture:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("키 지정")
+        win.resizable(False, False)
+        win.transient(self.root)
+        ttk.Label(win, text="사용할 키를 누르세요", padding=30).pack()
+        win.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 60}")
+        win.bind("<Key>", lambda e: "break")
+        win.protocol("WM_DELETE_WINDOW", self.end_capture)
+        self.capture = (row, win)
+        win.grab_set()
+        win.focus_force()
+
+    def end_capture(self, key=None):
+        row, win = self.capture
+        self.capture = None
+        win.destroy()
+        if key is not None:
+            row.key = key
+            row.key_btn.configure(text=key_name(key))
+            self.mark_dirty()
+
+    def _on_key(self, key):  # 키 감지 스레드
+        if self.capture:
+            self.ui_queue.put(("key", key))
+        else:
+            self.engine.on_key(key)
+
+    # ----- 저장 / 시작 -----
+
+    def read_rows(self):
+        skills = []
+        for i, row in enumerate(self.rows, 1):
+            name = row.name.get().strip()
+            sec_text = row.seconds.get().strip()
+            if row.key is None and not name and not sec_text:
+                continue  # 빈 줄은 무시
+            label = name or f"{i}번째 줄"
+            if not name:
+                raise ValueError(f"{label}: 스킬 이름을 입력하세요.")
+            if row.key is None:
+                raise ValueError(f"{label}: 키를 지정하세요. 안 쓰는 줄은 삭제하세요.")
+            try:
+                seconds = float(sec_text)
+            except ValueError:
+                seconds = 0
+            if not (math.isfinite(seconds) and seconds > 0):
+                raise ValueError(f"{label}: 초는 0보다 큰 숫자로 입력하세요.")
+            skills.append({"key": row.key, "name": name, "seconds": seconds})
+        if not skills:
+            raise ValueError("스킬을 하나 이상 입력하세요.")
+        return skills
+
+    def save(self):
+        try:
+            skills = self.read_rows()
+        except ValueError as e:
+            messagebox.showwarning("저장", str(e))
+            return
+        for row in [r for r in self.rows
+                    if r.key is None and not r.name.get().strip()]:
+            self.rows.remove(row)
+            row.destroy()
+        self.layout_rows()
+
+        config = {"maple_only": self.maple_only.get(), "skills": skills}
+        self.busy = True
+        self.status.set("음성을 만드는 중...")
+        self.refresh_state()
+
+        def work():
+            try:
+                save_config(config)
+                synthesize([s["name"] for s in skills])
+                self.ui_queue.put(("saved", config))
+            except Exception as e:
+                self.ui_queue.put(("save_failed", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def toggle(self):
+        if self.engine.running:
+            self.engine.stop_timers()
+            self.player.clear()
+            self.status.set("정지했습니다.")
+        else:
+            self.engine.start_timers(self.saved["skills"], self.saved["maple_only"])
+            self.root.focus_set()
+            self.status.set("감지 중입니다. 키를 누르면 타이머가 시작됩니다.")
+        self.refresh_state()
+
+    def preview(self, row):
+        self.player.play(sound_path(row.name.get().strip()))
+
+    # ----- 화면 갱신 -----
+
+    def tick(self):
+        try:
+            while True:
+                kind, value = self.ui_queue.get_nowait()
+                if kind == "key":
+                    if self.capture:
+                        self.end_capture(value)
+                elif kind == "saved":
+                    self.busy = False
+                    self.saved = value
+                    self.status.set("저장했습니다. 시작을 누르세요.")
+                    self.refresh_state()
+                elif kind == "save_failed":
+                    self.busy = False
+                    self.status.set("저장하지 못했습니다.")
+                    self.refresh_state()
+                    messagebox.showerror("저장", f"저장하지 못했습니다.\n{value}")
+        except queue.Empty:
+            pass
+
+        left = self.engine.remaining() if self.engine.running else []
+        for i, row in enumerate(self.rows):
+            value = left[i] if i < len(left) else None
+            text = "-" if value is None else f"{math.ceil(value * 10) / 10:.1f}"
+            if row.left.cget("text") != text:
+                row.left.configure(text=text)
+        self.root.after(50, self.tick)
+
+
+def relaunch_as_admin():
+    """메이플이 관리자 권한으로 돌면 일반 권한 앱에는 키가 전달되지 않는다."""
+    if shell32.IsUserAnAdmin() or "--no-admin" in sys.argv:
+        return False
+    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(exe):
+        exe = sys.executable
+    script = os.path.abspath(__file__)
+    return shell32.ShellExecuteW(None, "runas", exe, f'"{script}"', APP_DIR, 1) > 32
+
+
+def main():
+    if relaunch_as_admin():
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    app = App(root)
+    if not shell32.IsUserAnAdmin():
+        app.status.set("관리자 권한이 아니라서 게임 중 키 감지가 안 될 수 있습니다.")
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
