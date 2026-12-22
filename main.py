@@ -22,6 +22,7 @@ from ctypes import wintypes
 from tkinter import font as tkfont
 from tkinter import colorchooser, messagebox, ttk
 
+import theme as look
 from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -293,7 +294,7 @@ def make_key_id(vk, scan, e0):
 
 KEY_NAMES = {
     0x05: "마우스 뒤로", 0x06: "마우스 앞으로",
-    0x08: "Backspace", 0x09: "Tab", 0x0C: "Num5(NumLock 꺼짐)", 0x0D: "Enter",
+    0x08: "Backspace", 0x09: "Tab", 0x0C: "Num5 (꺼짐)", 0x0D: "Enter",
     0x13: "Pause", 0x14: "CapsLock", 0x15: "한/영", 0x19: "한자", 0x1B: "Esc",
     0x20: "Space", 0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
     0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2C: "PrtSc", 0x2D: "Ins",
@@ -507,6 +508,10 @@ class Engine(threading.Thread):
         now = time.monotonic()
         with self._lock:
             return [None if d is None else max(0.0, d - now) for d in self._deadlines]
+
+    def durations(self):
+        with self._lock:
+            return [s["seconds"] for s in self._skills]
 
     def run(self):
         while True:
@@ -742,58 +747,170 @@ def save_config(config):
 # =========================================================
 
 
+CARD_COLUMNS = 2  # 카드를 한 줄에 몇 장 놓을지
+CARD_WIDTH = 424
+
+
 class Row:
+    """스킬 카드 한 장.
+
+    설정할 때는 모든 칸을 보여주고, 감지 중에는 접어서 이름과 남은 시간만 크게 보여준다.
+    """
+
     def __init__(self, app, skill):
         self.app = app
+        theme = self.theme = app.theme
+        px = theme.px
         self.key = skill["key"]
         self.name = tk.StringVar(value=skill["name"])
         sec = skill["seconds"]
         self.seconds = tk.StringVar(value="" if sec is None else f"{sec:g}")
-        parent = app.table
+        card = self.card = ttk.Frame(
+            app.table, style="Card.TFrame", padding=(px(16), px(14), px(16), px(14))
+        )
+        card.columnconfigure(0, weight=1, minsize=px(CARD_WIDTH - 32))
+
+        top = self.top = tk.Frame(card, bg=look.CARD)
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, minsize=px(100))
+        top.columnconfigure(1, weight=1)
         self.key_btn = ttk.Button(
-            parent, text=key_name(self.key), width=14,
+            top, text=key_name(self.key), width=1, style="Key.TButton",
             command=lambda: app.capture_key(self),
         )
-        self.name_entry = ttk.Entry(parent, textvariable=self.name, width=20)
-        self.sec_entry = ttk.Entry(
-            parent, textvariable=self.seconds, width=8, justify="right"
+        self.key_btn.grid(row=0, column=0, sticky="ew")
+        self.name_entry = ttk.Entry(
+            top, textvariable=self.name, width=1, font=theme.font(12, "bold")
         )
-        self.voice = tk.BooleanVar(value=skill["voice"])
-        self.voice_chk = ttk.Checkbutton(
-            parent, text="보이스", variable=self.voice, command=app.mark_dirty
+        self.name_entry.grid(row=0, column=1, sticky="ew", padx=(px(10), 0))
+        self.hint = ttk.Label(top, text="스킬 이름 (읽어줄 말)", style="Hint.TLabel")
+        self.hint.bind("<Button-1>", lambda e: self.name_entry.focus_set())
+        # 감지 중에만 보이는 것: 작은 미리보기, 남은 시간
+        self.live_play_btn = ttk.Button(
+            top, text="미리보기", width=8, style="Ghost.TButton",
+            command=lambda: app.preview(self),
+        )
+        self.left = ttk.Label(top, text="", width=5, anchor="e", style="Idle.Time.TLabel")
+
+        middle = self.middle = tk.Frame(card, bg=look.CARD)
+        middle.grid(row=1, column=0, sticky="ew", pady=px(12))
+        self.sec_entry = ttk.Entry(
+            middle, textvariable=self.seconds, width=6, justify="center",
+            font=theme.font(11),
+        )
+        self.sec_entry.pack(side="left")
+        ttk.Label(middle, text="초 뒤 알림", style="Card.TLabel").pack(
+            side="left", padx=(px(8), 0)
         )
         self.effect_on = tk.BooleanVar(value=skill["effect_on"])
         self.effect_chk = ttk.Checkbutton(
-            parent, text="효과음", variable=self.effect_on, command=app.mark_dirty
+            middle, text="  효과음", variable=self.effect_on, command=self.effect_changed,
+            style="Card.TCheckbutton",
         )
+        self.effect_chk.pack(side="right")
+        self.voice = tk.BooleanVar(value=skill["voice"])
+        self.voice_chk = ttk.Checkbutton(
+            middle, text="  보이스", variable=self.voice, command=app.mark_dirty,
+            style="Card.TCheckbutton",
+        )
+        self.voice_chk.pack(side="right", padx=(0, px(18)))
+
+        low = self.low = tk.Frame(card, bg=look.CARD)
+        low.grid(row=2, column=0, sticky="ew")
+        low.columnconfigure(0, weight=1)
         self.effect = skill["effect"]
         self.effect_btn = ttk.Button(
-            parent, text=NAMES[self.effect], width=24,
+            low, text=NAMES[self.effect], width=1, style="Card.TButton",
             command=lambda: app.pick_effect(self),
         )
-        self.left = ttk.Label(
-            parent, text="-", width=7, anchor="e", font=("맑은 고딕", 14, "bold")
-        )
+        self.effect_btn.grid(row=0, column=0, sticky="ew")
         self.play_btn = ttk.Button(
-            parent, text="미리보기", width=8, command=lambda: app.preview(self)
+            low, text="미리보기", width=9, style="Card.TButton",
+            command=lambda: app.preview(self),
         )
+        self.play_btn.grid(row=0, column=1, padx=px(8))
         self.del_btn = ttk.Button(
-            parent, text="삭제", width=5, command=lambda: app.remove_row(self)
+            low, text="삭제", width=5, style="Ghost.TButton",
+            command=lambda: app.remove_row(self),
         )
-        self.widgets = [
-            self.key_btn, self.name_entry, self.sec_entry,
-            self.voice_chk, self.effect_chk, self.effect_btn, self.left, self.play_btn, self.del_btn,
-        ]
-        self.name.trace_add("write", lambda *_: app.mark_dirty())
+        self.del_btn.grid(row=0, column=2)
+
+        # 남은 시간 막대
+        self.bar = tk.Canvas(
+            card, height=px(4), bg=look.FIELD, highlightthickness=0, bd=0
+        )
+        self.bar.grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
+        self.fill = self.bar.create_rectangle(0, 0, 0, 0, width=0, fill=look.ACCENT)
+        self.name.trace_add("write", lambda *_: (self.show_hint(), app.mark_dirty()))
         self.seconds.trace_add("write", lambda *_: app.mark_dirty())
+        self.show_hint()
+        self.show_effect()
+        self.set_live(False)
+
+    def show_effect(self):
+        self.effect_btn.configure(
+            text=NAMES[self.effect],
+            style="Card.TButton" if self.effect_on.get() else "Dim.TButton",
+        )
+
+    def effect_changed(self):
+        self.show_effect()
+        self.app.mark_dirty()
+
+    def set_live(self, live):
+        """감지 중이면 접고, 아니면 편다."""
+        # 숫자가 생기거나 바뀌어도 카드 크기가 흔들리지 않게 자리를 잡아 둔다
+        px = self.theme.px
+        self.top.columnconfigure(3, minsize=px(92) if live else 0)
+        self.top.rowconfigure(0, minsize=px(42) if live else 0)
+        if live:
+            self.middle.grid_remove()
+            self.low.grid_remove()
+            self.bar.grid()
+            self.live_play_btn.grid(row=0, column=2, padx=px(4))
+            self.left.grid(row=0, column=3, sticky="e")
+            self.show_left(None, 1)
+        else:
+            self.live_play_btn.grid_remove()
+            self.left.grid_remove()
+            self.left.configure(text="")
+            self.middle.grid()
+            self.low.grid()
+            self.bar.coords(self.fill, 0, 0, 0, 0)
+            self.bar.grid_remove()
+
+    def show_hint(self):
+        """이름이 비어 있을 때만 안내 글자를 보여준다."""
+        if self.name.get():
+            self.hint.place_forget()
+        else:
+            self.hint.place(
+                in_=self.name_entry, x=self.theme.px(11), rely=0.5, anchor="w"
+            )
 
     def place(self, index):
-        for col, w in enumerate(self.widgets):
-            w.grid(row=index + 1, column=col, padx=4, pady=3, sticky="ew")
+        self.app.put_card(self.card, index)
+
+    def show_left(self, value, total):
+        """남은 초를 숫자와 막대로 표시. value 가 None 이면 키를 기다리는 중."""
+        if value is None:
+            text, kind, part = "대기", "Idle", 0
+        else:
+            text = f"{math.ceil(value * 10) / 10:.1f}"
+            kind = "Urgent" if value <= 5 else "Run"
+            part = min(1, value / total)
+        if self.left.cget("text") == text:
+            return
+        self.left.configure(text=text, style=f"{kind}.Time.TLabel")
+        self.bar.itemconfigure(
+            self.fill, fill=look.URGENT if kind == "Urgent" else look.ACCENT
+        )
+        self.bar.coords(
+            self.fill, 0, 0, round(self.bar.winfo_width() * part), self.theme.px(4)
+        )
 
     def destroy(self):
-        for w in self.widgets:
-            w.destroy()
+        self.card.destroy()
 
 
 class EffectPicker:
@@ -806,20 +923,26 @@ class EffectPicker:
         win.title("효과음 고르기")
         win.transient(app.root)
         win.resizable(False, False)
+        win.configure(bg=look.BG)
+        px = app.theme.px
         win.geometry(f"+{app.root.winfo_rootx() + 60}+{app.root.winfo_rooty() + 20}")
-        ttk.Label(win, text="누르면 들려줍니다. 마음에 들면 선택을 누르세요.").pack(
-            anchor="w", padx=12, pady=(12, 6)
+        ttk.Label(win, text="효과음 고르기", style="Big.TLabel").pack(
+            anchor="w", padx=px(20), pady=(px(18), 0)
         )
+        ttk.Label(
+            win, text="누르면 들려줍니다. 마음에 들면 선택을 누르세요.",
+            style="Status.TLabel",
+        ).pack(anchor="w", padx=px(20), pady=(px(4), px(14)))
         body = ttk.Frame(win)
-        body.pack(padx=12)
+        body.pack(padx=px(20))
         bar = ttk.Scrollbar(body)
         self.tree = ttk.Treeview(
-            body, show="tree", selectmode="browse", height=18, yscrollcommand=bar.set
+            body, show="tree", selectmode="browse", height=15, yscrollcommand=bar.set
         )
         bar.configure(command=self.tree.yview)
-        self.tree.column("#0", width=340)
+        self.tree.column("#0", width=px(360))
         self.tree.pack(side="left")
-        bar.pack(side="right", fill="y")
+        bar.pack(side="right", fill="y", padx=(px(6), 0))
         for n, (category, items) in enumerate(CATEGORIES.items()):
             node = self.tree.insert(
                 "", "end", iid=f"category{n}", text=f"{category}  {len(items)}개"
@@ -829,20 +952,29 @@ class EffectPicker:
         self.tree.see(row.effect)
         self.tree.selection_set(row.effect)
         self.tree.focus(row.effect)
-        # 처음 선택 표시로는 소리를 내지 않는다
-        win.after_idle(
-            lambda: self.tree.bind("<<TreeviewSelect>>", lambda e: self.listen())
-        )
+        self.heard = row.effect  # 처음 선택 표시로는 소리를 내지 않는다
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", lambda e: self.choose())
         buttons = ttk.Frame(win)
-        buttons.pack(fill="x", padx=12, pady=12)
-        ttk.Button(buttons, text="다시 듣기", command=self.listen).pack(side="left")
-        ttk.Button(buttons, text="취소", command=win.destroy).pack(side="right")
-        ttk.Button(buttons, text="선택", command=self.choose).pack(
-            side="right", padx=(0, 6)
-        )
+        buttons.pack(fill="x", padx=px(20), pady=px(18))
+        ttk.Button(
+            buttons, text="다시 듣기", command=self.listen, style="Tool.TButton"
+        ).pack(side="left", fill="y")
+        ttk.Button(
+            buttons, text="취소", command=win.destroy, style="Tool.TButton"
+        ).pack(side="right", fill="y")
+        ttk.Button(
+            buttons, text="선택", command=self.choose, style="Start.TButton"
+        ).pack(side="right", padx=(0, px(8)))
+        app.theme.dark_title_bar(win)
         win.grab_set()
         self.tree.focus_set()
+
+    def on_select(self, _event):
+        effect_id = self.selected()
+        if effect_id and effect_id != self.heard:
+            self.listen()
+        self.heard = effect_id
 
     def selected(self):
         chosen = self.tree.selection()
@@ -859,8 +991,8 @@ class EffectPicker:
         if not effect_id:
             return
         self.row.effect = effect_id
-        self.row.effect_btn.configure(text=NAMES[effect_id])
         self.row.effect_on.set(True)
+        self.row.show_effect()
         self.win.destroy()
         self.app.mark_dirty()
 
@@ -868,16 +1000,17 @@ class EffectPicker:
 class GuideWindow:
     """사용 가이드 그림을 스크롤해서 보는 창."""
 
-    def __init__(self, root):
+    def __init__(self, root, theme):
         self.image = tk.PhotoImage(master=root, file=GUIDE_PATH)
         win = self.win = tk.Toplevel(root)
         win.title("사용 가이드")
+        win.configure(bg=look.BG)
         width, height = self.image.width(), self.image.height()
         shown = min(height, win.winfo_screenheight() - 140)
         bar = ttk.Scrollbar(win)
         bar.pack(side="right", fill="y")
         canvas = tk.Canvas(
-            win, width=width, height=shown, highlightthickness=0,
+            win, width=width, height=shown, highlightthickness=0, bg=look.BG,
             scrollregion=(0, 0, width, height), yscrollincrement=40,
             yscrollcommand=bar.set,
         )
@@ -899,6 +1032,7 @@ class GuideWindow:
             win.bind(key, lambda e, a=amount, u=unit: canvas.yview_scroll(a, u))
         win.bind("<Escape>", lambda e: win.destroy())
         self.canvas = canvas
+        theme.dark_title_bar(win)
         win.focus_set()
 
 
@@ -922,53 +1056,75 @@ class App:
 
         root.title("설치기 타이머")
         root.resizable(False, False)
-        body = ttk.Frame(root, padding=12)
+        theme = self.theme = look.Theme(root)
+        px = theme.px
+        body = ttk.Frame(root, padding=(px(20), px(18), px(20), px(20)))
         body.pack()
 
-        self.table = ttk.Frame(body)
-        self.table.pack(fill="x")
-        for col, text in enumerate(["키", "스킬 이름 (읽어줄 말)", "초", "", "", "효과음 종류", "남은 시간"]):
-            ttk.Label(self.table, text=text).grid(row=0, column=col, padx=4)
-
-        opts = ttk.Frame(body)
-        opts.pack(fill="x", pady=(8, 0))
-        self.add_btn = ttk.Button(opts, text="+ 스킬 추가", command=self.add_blank_row)
-        self.add_btn.pack(side="left")
-        self.maple_only = tk.BooleanVar()
-        self.maple_chk = ttk.Checkbutton(
-            opts, text="메이플 창이 활성일 때만 감지",
-            variable=self.maple_only, command=self.mark_dirty,
-        )
-        self.maple_chk.pack(side="right")
-
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(10, 0))
-        self.save_btn = ttk.Button(actions, text="저장", command=self.save)
-        self.save_btn.pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=5)
-        self.start_btn = ttk.Button(actions, text="시작", command=self.toggle)
-        self.start_btn.pack(side="left", expand=True, fill="x", padx=(4, 0), ipady=5)
+        # 위: 지금 상태 + 알림 도구
+        head = ttk.Frame(body)
+        head.pack(fill="x", pady=(0, px(16)))
         self.guide = None
         self.guide_btn = ttk.Button(
-            actions, text="?", width=3, command=self.show_guide
+            head, text="?", width=2, command=self.show_guide, style="Tool.TButton"
         )
-        self.guide_btn.pack(side="right", padx=(4, 0), ipady=5)
-        self.color_swatch = tk.PhotoImage(master=root, width=16, height=16)
+        self.guide_btn.pack(side="right", padx=(px(8), 0))
         self.color_btn = ttk.Button(
-            actions, text="글자 색", image=self.color_swatch, compound="left",
-            width=9, command=self.pick_color,
+            head, text=" 글자 색", compound="left", width=9,
+            command=self.pick_color, style="Tool.TButton",
         )
-        self.color_btn.pack(side="right", padx=(4, 0), ipady=5)
+        self.color_btn.pack(side="right", padx=(px(8), 0))
         self.visual_btn = ttk.Button(
-            actions, width=14, command=lambda: self.toggle_option("visual_on")
+            head, width=13, command=lambda: self.toggle_option("visual_on")
         )
-        self.visual_btn.pack(side="right", padx=(4, 0), ipady=5)
+        self.visual_btn.pack(side="right", padx=(px(8), 0))
         self.sound_btn = ttk.Button(
-            actions, width=10, command=lambda: self.toggle_option("sound_on")
+            head, width=9, command=lambda: self.toggle_option("sound_on")
         )
-        self.sound_btn.pack(side="right", padx=(12, 0), ipady=5)
-
+        self.sound_btn.pack(side="right", padx=(px(12), 0))
+        self.state_label = ttk.Label(head, style="Big.TLabel")
+        self.state_label.pack(anchor="w")
         self.status = tk.StringVar()
-        ttk.Label(body, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            head, textvariable=self.status, style="Status.TLabel", wraplength=px(440)
+        ).pack(anchor="w")
+
+        # 가운데: 스킬 카드. 화면보다 길어지면 스크롤
+        area = ttk.Frame(body)
+        area.pack(fill="x")
+        self.view = tk.Canvas(area, bg=look.BG, highlightthickness=0, bd=0)
+        self.view.pack(side="left")
+        self.view_bar = ttk.Scrollbar(area, command=self.view.yview)
+        self.view.configure(yscrollcommand=self.view_bar.set, yscrollincrement=px(20))
+        self.table = ttk.Frame(self.view)
+        for col in range(CARD_COLUMNS):
+            self.table.columnconfigure(col, uniform="card", minsize=px(CARD_WIDTH))
+        self.add_btn = ttk.Button(
+            self.table, text="+ 스킬 추가", command=self.add_blank_row,
+            style="Add.TButton",
+        )
+        self.view.create_window(0, 0, window=self.table, anchor="nw")
+        self.table.bind("<Configure>", lambda e: self.fit_list())
+        root.bind("<MouseWheel>", self.scroll_list)
+
+        # 아래: 감지 조건 + 저장·시작
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(px(8), 0))
+        self.start_btn = ttk.Button(
+            actions, text="시작", command=self.toggle, style="Start.TButton", width=24
+        )
+        self.start_btn.pack(side="right", fill="y")
+        self.save_btn = ttk.Button(
+            actions, text="저장", command=self.save, style="Tool.TButton", width=12
+        )
+        self.save_btn.pack(side="right", fill="y", padx=(0, px(8)))
+        self.maple_only = tk.BooleanVar()
+        self.maple_chk = ttk.Checkbutton(
+            actions, text="  메이플 창이 활성일 때만 감지",
+            variable=self.maple_only, command=self.mark_dirty,
+        )
+        self.maple_chk.pack(side="left")
+        theme.dark_title_bar(root)
 
         config, from_file = load_config()
         self.maple_only.set(config["maple_only"])
@@ -1001,10 +1157,44 @@ class App:
     def layout_rows(self):
         for i, row in enumerate(self.rows):
             row.place(i)
+        if self.engine.running:
+            self.add_btn.grid_remove()
+        else:
+            self.put_card(self.add_btn, len(self.rows))
+        lines = max(self.table.grid_size()[1], len(self.rows) // CARD_COLUMNS + 1)
+        for line in range(lines):
+            used = line <= len(self.rows) // CARD_COLUMNS and not self.engine.running
+            self.table.rowconfigure(line, minsize=self.theme.px(76) if used else 0)
+
+    def put_card(self, widget, index):
+        gap = self.theme.px(12)
+        line, col = divmod(index, CARD_COLUMNS)
+        widget.grid(
+            row=line, column=col, sticky="nswe", pady=(0, gap),
+            padx=(0, gap // 2) if col == 0 else (gap // 2, 0),
+        )
+
+    def fit_list(self):
+        width, height = self.table.winfo_reqwidth(), self.table.winfo_reqheight()
+        room = max(self.theme.px(160), self.root.winfo_screenheight() - self.theme.px(320))
+        self.view.configure(
+            width=width, height=min(height, room), scrollregion=(0, 0, width, height)
+        )
+        if height > room:
+            self.view_bar.pack(side="right", fill="y", padx=(self.theme.px(6), 0))
+        else:
+            self.view_bar.pack_forget()
+
+    def scroll_list(self, event):
+        # 효과음·가이드 창에서 굴린 휠은 무시
+        if event.widget.winfo_toplevel() is self.root and self.view_bar.winfo_ismapped():
+            self.view.yview_scroll(-3 if event.delta > 0 else 3, "units")
 
     def add_blank_row(self):
         self.rows.append(Row(self, new_skill()))
         self.layout_rows()
+        self.root.update_idletasks()
+        self.view.yview_moveto(1.0)
         self.mark_dirty()
 
     def remove_row(self, row):
@@ -1030,15 +1220,31 @@ class App:
         can_start = running or (
             self.saved is not None and not self.busy
         )
+        if running:
+            state = "감지 중"
+        elif self.busy:
+            state = "저장 중"
+        else:
+            state = "준비됨" if self.saved is not None else "저장 필요"
+        # 다음에 눌러야 할 버튼 하나만 강조한다
+        need_save = not running and not self.busy and self.saved is None
+        self.save_btn.configure(style="Start.TButton" if need_save else "Tool.TButton")
+        self.state_label.configure(
+            text=state, foreground=look.ACCENT if running else look.TEXT
+        )
         self.start_btn.configure(
             text="정지" if running else "시작",
             state="normal" if can_start else "disabled",
+            style="Stop.TButton" if running else "Start.TButton",
         )
-        on = self.options
-        self.sound_btn.configure(text="소리 켜짐" if on["sound_on"] else "소리 꺼짐")
-        self.visual_btn.configure(
-            text="시각효과 켜짐" if on["visual_on"] else "시각효과 꺼짐"
-        )
+        for button, label, name in (
+            (self.sound_btn, "소리", "sound_on"), (self.visual_btn, "시각효과", "visual_on"),
+        ):
+            on = self.options[name]
+            button.configure(
+                text=f"{label} {'켜짐' if on else '꺼짐'}",
+                style="On.TButton" if on else "Off.TButton",
+            )
 
     def toggle_option(self, name):
         """소리·시각효과는 감지 중에도 바로 바뀌고, 따로 저장을 누르지 않아도 기억한다."""
@@ -1062,8 +1268,8 @@ class App:
     def apply_color(self):
         color = self.options["text_color"]
         self.overlay.set_color(color)
-        self.color_swatch.put("#808080", to=(0, 0, 16, 16))  # 테두리
-        self.color_swatch.put(color, to=(1, 1, 15, 15))
+        self.color_swatch = self.theme.box(color, look.TEXT, radius=8, size=16)
+        self.color_btn.configure(image=self.color_swatch)
 
     def pick_color(self):
         """글자 색도 소리·시각효과처럼 바로 적용되고 기억된다."""
@@ -1085,7 +1291,7 @@ class App:
             self.guide.win.focus_set()
             return
         try:
-            self.guide = GuideWindow(self.root)
+            self.guide = GuideWindow(self.root, self.theme)
         except tk.TclError as e:
             messagebox.showerror("사용 가이드", f"가이드 그림을 열지 못했습니다.\n{e}")
 
@@ -1101,7 +1307,15 @@ class App:
         win.title("키 지정")
         win.resizable(False, False)
         win.transient(self.root)
-        ttk.Label(win, text="사용할 키를 누르세요", padding=30).pack()
+        win.configure(bg=look.BG)
+        px = self.theme.px
+        ttk.Label(win, text="사용할 키를 누르세요", style="Big.TLabel").pack(
+            padx=px(48), pady=(px(32), px(4))
+        )
+        ttk.Label(
+            win, text="마우스 옆 버튼도 됩니다. 창을 닫으면 취소됩니다.", style="Status.TLabel"
+        ).pack(padx=px(48), pady=(0, px(32)))
+        self.theme.dark_title_bar(win)
         win.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 60}")
         win.bind("<Key>", lambda e: self.capture_from_window(win, e))
         win.protocol("WM_DELETE_WINDOW", self.end_capture)
@@ -1218,16 +1432,28 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def set_live(self, live):
+        for row in self.rows:
+            row.set_live(live)
+        self.layout_rows()
+        if live:
+            self.save_btn.pack_forget()
+        else:
+            self.save_btn.pack(side="right", fill="y", padx=(0, self.theme.px(8)))
+        self.view.yview_moveto(0)
+
     def toggle(self):
         if self.engine.running:
             self.engine.stop_timers()
             self.player.clear()
             self.overlay.clear()
+            self.set_live(False)
             self.status.set("정지했습니다.")
         else:
             self.engine.start_timers(self.saved["skills"], self.saved["maple_only"])
             self.root.focus_set()
-            self.status.set("감지 중입니다. 키를 누르면 타이머가 시작됩니다.")
+            self.set_live(True)
+            self.status.set("스킬 키를 누르면 타이머가 시작됩니다.")
         self.refresh_state()
 
     def preview(self, row):
@@ -1285,12 +1511,11 @@ class App:
             pass
 
         self.overlay.update()
-        left = self.engine.remaining() if self.engine.running else []
-        for i, row in enumerate(self.rows):
-            value = left[i] if i < len(left) else None
-            text = "-" if value is None else f"{math.ceil(value * 10) / 10:.1f}"
-            if row.left.cget("text") != text:
-                row.left.configure(text=text)
+        if self.engine.running:
+            for row, value, total in zip(
+                self.rows, self.engine.remaining(), self.engine.durations()
+            ):
+                row.show_left(value, total)
 
 
 def relaunch_as_admin():
