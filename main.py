@@ -27,6 +27,7 @@ from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 SOUND_DIR = os.path.join(APP_DIR, "sounds")
+GUIDE_PATH = os.path.join(APP_DIR, "guide_app.png")  # guide.png 을 창 크기에 맞게 줄인 것
 LOG_PATH = os.path.join(APP_DIR, "overlay.log")  # 글자가 안 보일 때 원인 확인용
 TARGET_WND_TITLE = "MapleStory"
 DEFAULT_COLOR = "#ffe14d"  # 게임 화면에 띄우는 글자 색
@@ -864,6 +865,43 @@ class EffectPicker:
         self.app.mark_dirty()
 
 
+class GuideWindow:
+    """사용 가이드 그림을 스크롤해서 보는 창."""
+
+    def __init__(self, root):
+        self.image = tk.PhotoImage(master=root, file=GUIDE_PATH)
+        win = self.win = tk.Toplevel(root)
+        win.title("사용 가이드")
+        width, height = self.image.width(), self.image.height()
+        shown = min(height, win.winfo_screenheight() - 140)
+        bar = ttk.Scrollbar(win)
+        bar.pack(side="right", fill="y")
+        canvas = tk.Canvas(
+            win, width=width, height=shown, highlightthickness=0,
+            scrollregion=(0, 0, width, height), yscrollincrement=40,
+            yscrollcommand=bar.set,
+        )
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.create_image(0, 0, image=self.image, anchor="nw")
+        bar.configure(command=canvas.yview)
+        x = max(0, (win.winfo_screenwidth() - width) // 2)
+        win.geometry(f"+{x}+30")
+        win.resizable(False, True)
+        win.maxsize(win.winfo_screenwidth(), height)
+        win.bind(
+            "<MouseWheel>",
+            lambda e: canvas.yview_scroll(-3 if e.delta > 0 else 3, "units"),
+        )
+        for key, amount, unit in (
+            ("<Up>", -1, "units"), ("<Down>", 1, "units"),
+            ("<Prior>", -1, "pages"), ("<Next>", 1, "pages"),
+        ):
+            win.bind(key, lambda e, a=amount, u=unit: canvas.yview_scroll(a, u))
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.canvas = canvas
+        win.focus_set()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -909,6 +947,11 @@ class App:
         self.save_btn.pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=5)
         self.start_btn = ttk.Button(actions, text="시작", command=self.toggle)
         self.start_btn.pack(side="left", expand=True, fill="x", padx=(4, 0), ipady=5)
+        self.guide = None
+        self.guide_btn = ttk.Button(
+            actions, text="?", width=3, command=self.show_guide
+        )
+        self.guide_btn.pack(side="right", padx=(4, 0), ipady=5)
         self.color_swatch = tk.PhotoImage(master=root, width=16, height=16)
         self.color_btn = ttk.Button(
             actions, text="글자 색", image=self.color_swatch, compound="left",
@@ -1034,6 +1077,17 @@ class App:
         self.save_options()
         # 메이플이 떠 있으면 바뀐 색을 바로 보여준다
         self.overlay.show("글자 색")
+
+    def show_guide(self):
+        if self.guide and self.guide.win.winfo_exists():
+            self.guide.win.deiconify()
+            self.guide.win.lift()
+            self.guide.win.focus_set()
+            return
+        try:
+            self.guide = GuideWindow(self.root)
+        except tk.TclError as e:
+            messagebox.showerror("사용 가이드", f"가이드 그림을 열지 못했습니다.\n{e}")
 
     def pick_effect(self, row):
         EffectPicker(self, row)
