@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -19,7 +20,7 @@ import tkinter as tk
 import winsound
 from ctypes import wintypes
 from tkinter import font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import colorchooser, messagebox, ttk
 
 from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 
@@ -28,6 +29,7 @@ CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 SOUND_DIR = os.path.join(APP_DIR, "sounds")
 LOG_PATH = os.path.join(APP_DIR, "overlay.log")  # 글자가 안 보일 때 원인 확인용
 TARGET_WND_TITLE = "MapleStory"
+DEFAULT_COLOR = "#ffe14d"  # 게임 화면에 띄우는 글자 색
 VOICE_RATE = 1  # 말 속도 (-10 ~ 10)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -527,12 +529,11 @@ class Overlay:
     TEXT_HEIGHT = 0.20  # 게임 창 높이 대비 글자 높이
     SHOW_SECONDS = 1.6
     FADE_SECONDS = 0.4
-    COLOR = "#FFE14D"
-    OUTLINE = "#000000"
     CLEAR = "#010101"  # 이 색은 투명하게 처리된다 (외곽선과 비슷해야 테두리가 깨끗함)
     HIDDEN = (-32000, -32000, 1, 1)
 
     def __init__(self, root):
+        self.set_color(DEFAULT_COLOR)
         self.messages = []  # [(이름, 사라질 시각)]
         self._log_at = None
         self.win = tk.Toplevel(root)
@@ -550,6 +551,14 @@ class Overlay:
         user32.SetWindowLongW(
             self.hwnd, -20, style | 0x80000 | 0x20 | 0x80 | 0x08000000
         )
+
+    def set_color(self, color):
+        # 투명 처리용 색과 겹치면 글자가 사라지므로 검정으로 바꾼다
+        self.color = "#000000" if color == self.CLEAR else color
+        r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+        # 어두운 글자는 검은 테두리에 묻히므로 흰 테두리를 쓴다
+        dark = 0.299 * r + 0.587 * g + 0.114 * b < 70
+        self.outline = "#ffffff" if dark else "#000000"
 
     def show(self, name):
         """메이플 창이 없으면 False."""
@@ -618,10 +627,10 @@ class Overlay:
                     if dx or dy:
                         self.canvas.create_text(
                             w / 2 + dx, cy + dy, text=name,
-                            font=self.font, fill=self.OUTLINE,
+                            font=self.font, fill=self.outline,
                         )
             self.canvas.create_text(
-                w / 2, cy, text=name, font=self.font, fill=self.COLOR
+                w / 2, cy, text=name, font=self.font, fill=self.color
             )
 
     def _move(self, place):
@@ -685,6 +694,7 @@ DEFAULT_CONFIG = {
     "maple_only": True,
     "sound_on": True,
     "visual_on": True,
+    "text_color": DEFAULT_COLOR,
     "skills": [new_skill(n) for n in ("야누스", "에르다 파운틴", "메일스트롬")],
 }
 
@@ -704,10 +714,12 @@ def load_config():
             }
             for s in data["skills"]
         ]
+        color = str(data.get("text_color", "")).lower()
         return {
             "maple_only": bool(data["maple_only"]),
             "sound_on": bool(data.get("sound_on", True)),
             "visual_on": bool(data.get("visual_on", True)),
+            "text_color": color if re.fullmatch("#[0-9a-f]{6}", color) else DEFAULT_COLOR,
             "skills": skills,
         }, True
     except FileNotFoundError:
@@ -897,6 +909,12 @@ class App:
         self.save_btn.pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=5)
         self.start_btn = ttk.Button(actions, text="시작", command=self.toggle)
         self.start_btn.pack(side="left", expand=True, fill="x", padx=(4, 0), ipady=5)
+        self.color_swatch = tk.PhotoImage(master=root, width=16, height=16)
+        self.color_btn = ttk.Button(
+            actions, text="글자 색", image=self.color_swatch, compound="left",
+            width=9, command=self.pick_color,
+        )
+        self.color_btn.pack(side="right", padx=(4, 0), ipady=5)
         self.visual_btn = ttk.Button(
             actions, width=14, command=lambda: self.toggle_option("visual_on")
         )
@@ -911,10 +929,11 @@ class App:
 
         config, from_file = load_config()
         self.maple_only.set(config["maple_only"])
-        self.options = {k: config[k] for k in ("sound_on", "visual_on")}
+        self.options = {k: config[k] for k in ("sound_on", "visual_on", "text_color")}
         if from_file:
             self.on_disk = config
         self.overlay = Overlay(root)
+        self.apply_color()
         for s in config["skills"]:
             self.rows.append(Row(self, s))
         self.layout_rows()
@@ -985,13 +1004,36 @@ class App:
             self.player.clear()
         if not self.options["visual_on"]:
             self.overlay.clear()
-        if self.on_disk is not None:
-            self.on_disk = {**self.on_disk, **self.options}
-            try:
-                save_config(self.on_disk)
-            except OSError as e:
-                self.status.set(f"켜짐/꺼짐 상태를 저장하지 못했습니다: {e}")
+        self.save_options()
         self.refresh_state()
+
+    def save_options(self):
+        if self.on_disk is None:
+            return  # 아직 저장한 적이 없으면 저장 버튼을 누를 때 함께 저장된다
+        self.on_disk = {**self.on_disk, **self.options}
+        try:
+            save_config(self.on_disk)
+        except OSError as e:
+            self.status.set(f"바뀐 설정을 저장하지 못했습니다: {e}")
+
+    def apply_color(self):
+        color = self.options["text_color"]
+        self.overlay.set_color(color)
+        self.color_swatch.put("#808080", to=(0, 0, 16, 16))  # 테두리
+        self.color_swatch.put(color, to=(1, 1, 15, 15))
+
+    def pick_color(self):
+        """글자 색도 소리·시각효과처럼 바로 적용되고 기억된다."""
+        _, color = colorchooser.askcolor(
+            self.options["text_color"], parent=self.root, title="글자 색 고르기"
+        )
+        if not color:
+            return
+        self.options["text_color"] = color.lower()
+        self.apply_color()
+        self.save_options()
+        # 메이플이 떠 있으면 바뀐 색을 바로 보여준다
+        self.overlay.show("글자 색")
 
     def pick_effect(self, row):
         EffectPicker(self, row)
