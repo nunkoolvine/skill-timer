@@ -1,7 +1,7 @@
 """설치기 타이머: 키를 누르면 타이머가 (재)시작되고, 0초가 되면 스킬 이름을 읽어준다.
 
-키 입력은 Raw Input 으로 감지만 한다. 훅을 걸지 않으므로 키를 막거나 늦출 수 없고,
-키를 대신 입력하는 코드도 없다.
+키 입력은 Raw Input 과 키 상태 조회(GetAsyncKeyState)로 감지만 한다. 훅을 걸지 않으므로
+키를 막거나 늦출 수 없고, 키를 대신 입력하는 코드도 없다.
 """
 
 import base64
@@ -122,6 +122,8 @@ user32.GetRawInputData.argtypes = [
     ctypes.POINTER(wintypes.UINT), wintypes.UINT,
 ]
 user32.GetRawInputData.restype = wintypes.UINT
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 shell32.ShellExecuteW.argtypes = [
@@ -208,6 +210,33 @@ class KeyListener(threading.Thread):
             self.on_press(key)
 
 
+class KeyPoller(threading.Thread):
+    """키 상태를 10ms 마다 조회. Raw Input 이 막힌 환경을 위한 두 번째 감지 경로.
+
+    같은 누름이 양쪽에서 잡혀도 타이머가 몇 ms 차이로 다시 맞춰질 뿐이라 문제없다.
+    """
+
+    # 마우스 옆 버튼(5, 6) + 키보드. 좌우 구분 없는 Shift/Ctrl/Alt(0x10~0x12)는 제외
+    ALL_KEYS = [5, 6] + [k for k in range(0x08, 0xE0) if k not in (0x10, 0x11, 0x12)]
+
+    def __init__(self, on_press, wanted_keys):
+        super().__init__(daemon=True)
+        self.on_press = on_press
+        self.wanted_keys = wanted_keys
+
+    def run(self):
+        down = {}
+        while True:
+            time.sleep(0.01)
+            now = {k: bool(user32.GetAsyncKeyState(k) & 0x8000)
+                   for k in self.wanted_keys()}
+            for key, pressed in now.items():
+                # 방금 조회를 시작한 키는 기준 상태만 기록한다
+                if pressed and down.get(key) is False:
+                    self.on_press(key)
+            down = now
+
+
 # =========================================================
 # 키 이름
 # =========================================================
@@ -225,6 +254,7 @@ def make_key_id(vk, scan, e0):
 
 
 KEY_NAMES = {
+    0x05: "마우스 뒤로", 0x06: "마우스 앞으로",
     0x08: "Backspace", 0x09: "Tab", 0x0C: "Num5(NumLock 꺼짐)", 0x0D: "Enter",
     0x13: "Pause", 0x14: "CapsLock", 0x15: "한/영", 0x19: "한자", 0x1B: "Esc",
     0x20: "Space", 0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
@@ -391,6 +421,10 @@ class Engine(threading.Thread):
             for i in hits:
                 self._deadlines[i] = now + self._skills[i]["seconds"]
 
+    def keys(self):
+        with self._lock:
+            return {s["key"] for s in self._skills} if self.running else ()
+
     def remaining(self):
         """스킬별 남은 초. 돌고 있지 않으면 None."""
         now = time.monotonic()
@@ -503,6 +537,10 @@ class App:
         self.player = Player()
         self.engine = Engine(self.player.play)
         self.listener = KeyListener(self._on_key)
+        self.poller = KeyPoller(
+            self._on_key,
+            lambda: KeyPoller.ALL_KEYS if self.capture else self.engine.keys(),
+        )
 
         root.title("설치기 타이머")
         root.resizable(False, False)
@@ -552,8 +590,7 @@ class App:
         self.engine.start()
         self.listener.start()
         self.listener.ready.wait(5)
-        if self.listener.error:
-            messagebox.showerror("키 감지", f"키 감지를 켜지 못했습니다.\n{self.listener.error}")
+        self.poller.start()
         self.refresh_state()
         self.tick()
 
@@ -590,7 +627,7 @@ class App:
         for w in (self.add_btn, self.maple_chk, self.save_btn):
             w.configure(state=edit)
         can_start = running or (
-            self.saved is not None and not self.busy and not self.listener.error
+            self.saved is not None and not self.busy
         )
         self.start_btn.configure(
             text="정지" if running else "시작",
@@ -608,11 +645,37 @@ class App:
         win.transient(self.root)
         ttk.Label(win, text="사용할 키를 누르세요", padding=30).pack()
         win.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 60}")
-        win.bind("<Key>", lambda e: "break")
+        win.bind("<Key>", lambda e: self.capture_from_window(win, e))
         win.protocol("WM_DELETE_WINDOW", self.end_capture)
         self.capture = (row, win)
         win.grab_set()
         win.focus_force()
+
+    def capture_from_window(self, win, event):
+        """전역 감지가 0.3초 안에 못 잡으면, 창이 직접 받은 키로 지정하고 알려준다."""
+        key = {
+            "Shift_L": 0xA0, "Shift_R": 0xA1, "Control_L": 0xA2,
+            "Control_R": 0xA3, "Alt_L": 0xA4, "Alt_R": 0xA5,
+        }.get(event.keysym, event.keycode)
+
+        def fallback():
+            if not self.capture or self.capture[1] is not win:
+                return
+            if key in (0, 0xE5):  # 한글 입력 중이라 어떤 키인지 알 수 없음
+                messagebox.showwarning(
+                    "키 지정", "한/영 키로 영문으로 바꾼 뒤 다시 눌러 주세요.", parent=win
+                )
+                return
+            self.end_capture(key)
+            messagebox.showwarning(
+                "키 감지",
+                "키는 지정했지만, 이 PC에서 전역 키 감지가 막혀 있습니다.\n"
+                "이대로면 게임 중에 타이머가 시작되지 않을 수 있습니다.\n"
+                "보안 프로그램이나 게임 보안이 막는 경우일 수 있습니다.",
+            )
+
+        self.root.after(300, fallback)
+        return "break"
 
     def end_capture(self, key=None):
         row, win = self.capture
@@ -699,6 +762,12 @@ class App:
 
     def tick(self):
         try:
+            self.update_view()
+        finally:
+            self.root.after(50, self.tick)  # 한 번 오류가 나도 갱신은 계속
+
+    def update_view(self):
+        try:
             while True:
                 kind, value = self.ui_queue.get_nowait()
                 if kind == "key":
@@ -723,7 +792,6 @@ class App:
             text = "-" if value is None else f"{math.ceil(value * 10) / 10:.1f}"
             if row.left.cget("text") != text:
                 row.left.configure(text=text)
-        self.root.after(50, self.tick)
 
 
 def relaunch_as_admin():
