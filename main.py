@@ -23,16 +23,19 @@ from tkinter import font as tkfont
 from tkinter import colorchooser, messagebox, ttk
 
 import theme as look
+import updater
 from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = updater.APP_DIR
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 SOUND_DIR = os.path.join(APP_DIR, "sounds")
-GUIDE_PATH = os.path.join(APP_DIR, "guide_app.png")  # guide.png 을 창 크기에 맞게 줄인 것
+ICON_PATH = os.path.join(updater.RES_DIR, "icon.ico")
+GUIDE_PATH = os.path.join(updater.RES_DIR, "guide_app.png")  # guide.png 을 창 크기에 맞게 줄인 것
 LOG_PATH = os.path.join(APP_DIR, "overlay.log")  # 글자가 안 보일 때 원인 확인용
 TARGET_WND_TITLE = "MapleStory"
 DEFAULT_COLOR = "#ffe14d"  # 게임 화면에 띄우는 글자 색
 VOICE_RATE = 1  # 말 속도 (-10 ~ 10)
+UPDATE_EVERY = 60 * 60 * 1000  # 새 버전 확인 간격 (ms)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1124,6 +1127,9 @@ class App:
             variable=self.maple_only, command=self.mark_dirty,
         )
         self.maple_chk.pack(side="left")
+        self.update_btn = ttk.Button(actions, width=14, command=self.click_update)
+        self.update_btn.pack(side="left", padx=(px(20), 0))
+        self.set_update("unknown")
         theme.dark_title_bar(root)
 
         config, from_file = load_config()
@@ -1151,6 +1157,90 @@ class App:
         self.poller.start()
         self.refresh_state()
         self.tick()
+
+    # ----- 업데이트 -----
+
+    UPDATE_LOOKS = {
+        "unknown": ("업데이트 확인", "Off.TButton"),
+        "checking": ("확인 중...", "Off.TButton"),
+        "latest": ("최신 버전", "Off.TButton"),
+        "available": ("업데이트 있음", "On.TButton"),
+        "installing": ("업데이트 중...", "On.TButton"),
+    }
+
+    def set_update(self, state):
+        self.update_state = state
+        text, style = self.UPDATE_LOOKS[state]
+        self.update_btn.configure(text=text, style=style)
+
+    def watch_updates(self):
+        """켤 때 한 번, 그 뒤로 1시간마다 확인한다. 감지 중에도 확인만은 한다."""
+        self.check_update()
+        self.root.after(UPDATE_EVERY, self.watch_updates)
+
+    def check_update(self, asked=False):
+        """asked: 사용자가 버튼을 눌렀는지. 아니면 실패해도 조용히 넘어간다."""
+        if self.update_state in ("checking", "installing"):
+            return
+        before = self.update_state
+        self.set_update("checking")
+
+        def work():
+            try:
+                newer = updater.latest_version() > updater.local_version()
+                result = "available" if newer else "latest"
+            except Exception:  # 인터넷 끊김 등. 알고 있던 상태로 되돌린다
+                result = None
+            self.ui_queue.put(("checked", (result, before, asked)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def click_update(self):
+        if self.update_state in ("checking", "installing"):
+            return
+        if self.update_state != "available":
+            self.check_update(asked=True)
+            return
+        if self.engine.running or self.busy:
+            self.status.set("정지한 뒤에 업데이트할 수 있습니다.")
+            return
+        text = "새 버전을 받고 앱을 다시 켭니다."
+        if self.saved is None:
+            text += "\n저장하지 않은 입력값은 사라집니다."
+        if not messagebox.askokcancel("업데이트", text, parent=self.root):
+            return
+        self.set_update("installing")
+        self.busy = True
+        self.status.set("새 버전을 받는 중...")
+        self.refresh_state()
+
+        def work():
+            try:
+                updater.install()
+                self.ui_queue.put(("installed", None))
+            except Exception as e:
+                self.ui_queue.put(("install_failed", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def restart(self):
+        """새 앱이 켜지면서 이 앱을 끈다. 새 앱이 못 켜지면 이 앱이 그대로 남는다."""
+        self.status.set("업데이트했습니다. 다시 켜는 중...")
+        command = [sys.executable, *sys.argv[1:]]
+        if not updater.FROZEN:
+            command.insert(1, os.path.abspath(__file__))
+        try:
+            subprocess.Popen(command, cwd=APP_DIR)
+        except OSError:
+            self.restart_failed()
+        else:
+            self.root.after(15000, self.restart_failed)
+
+    def restart_failed(self):
+        self.busy = False
+        self.set_update("unknown")
+        self.refresh_state()
+        self.status.set("업데이트했습니다. 앱을 껐다가 다시 켜 주세요.")
 
     # ----- 행 -----
 
@@ -1223,7 +1313,7 @@ class App:
         if running:
             state = "감지 중"
         elif self.busy:
-            state = "저장 중"
+            state = "업데이트 중" if self.update_state == "installing" else "저장 중"
         else:
             state = "준비됨" if self.saved is not None else "저장 필요"
         # 다음에 눌러야 할 버튼 하나만 강조한다
@@ -1502,6 +1592,22 @@ class App:
                     self.saved = value
                     self.status.set("저장했습니다. 시작을 누르세요.")
                     self.refresh_state()
+                elif kind == "checked":
+                    result, before, asked = value
+                    self.set_update(result or before)
+                    if asked:
+                        self.status.set({
+                            "available": "새 버전이 있습니다. 버튼을 한 번 더 누르면 업데이트합니다.",
+                            "latest": "최신 버전을 쓰고 있습니다.",
+                        }.get(result, "새 버전을 확인하지 못했습니다. 인터넷 연결을 확인하세요."))
+                elif kind == "installed":
+                    self.restart()
+                elif kind == "install_failed":
+                    self.busy = False
+                    self.set_update("available")
+                    self.status.set("업데이트하지 못했습니다. 지금 버전은 그대로 쓸 수 있습니다.")
+                    self.refresh_state()
+                    messagebox.showerror("업데이트", f"업데이트하지 못했습니다.\n{value}")
                 elif kind == "save_failed":
                     self.busy = False
                     self.status.set("음성을 만들지 못했습니다.")
@@ -1522,6 +1628,8 @@ def relaunch_as_admin():
     """메이플이 관리자 권한으로 돌면 일반 권한 앱에는 키가 전달되지 않는다."""
     if shell32.IsUserAnAdmin() or "--no-admin" in sys.argv:
         return False
+    if updater.FROZEN:
+        return shell32.ShellExecuteW(None, "runas", sys.executable, None, APP_DIR, 1) > 32
     exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     if not os.path.exists(exe):
         exe = sys.executable
@@ -1556,6 +1664,8 @@ def close_previous():
 
 
 def main():
+    # exe 가 자기 자신을 다시 켤 때, 임시 폴더를 물려받지 않고 새로 풀게 한다
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     if relaunch_as_admin():
         return
     closed = close_previous()
@@ -1563,12 +1673,18 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # 모니터별 배율에서도 위치가 맞게
     except (AttributeError, OSError):
         pass
+    threading.Thread(target=updater.clean_old_exe, daemon=True).start()
     root = tk.Tk()
+    try:
+        root.iconbitmap(default=ICON_PATH)
+    except tk.TclError:
+        pass  # 아이콘이 없어도 앱은 켠다
     app = App(root)
     if not shell32.IsUserAnAdmin():
         app.status.set("관리자 권한이 아니라서 게임 중 키 감지가 안 될 수 있습니다.")
     if not closed:
         app.status.set("먼저 켜져 있던 창을 끄지 못했습니다. 직접 닫아 주세요.")
+    app.watch_updates()
     root.mainloop()
 
 

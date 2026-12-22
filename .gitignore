@@ -8,3 +8,9 @@ sounds/
 __pycache__/
 *.py[cod]
 .venv/
+
+# exe 만들 때 생기는 것
+build/
+dist/
+*.exe.old
+*.exe.new
