@@ -1,4 +1,4 @@
-"""설치기 타이머: 키를 누르면 타이머가 (재)시작되고, 0초가 되면 스킬 이름을 읽어준다.
+"""설치기 타이머: 키를 누르면 타이머가 (재)시작되고, 0초가 되면 소리와 글자로 알려준다.
 
 키 입력은 Raw Input 과 키 상태 조회(GetAsyncKeyState)로 감지만 한다. 훅을 걸지 않으므로
 키를 막거나 늦출 수 없고, 키를 대신 입력하는 코드도 없다.
@@ -18,7 +18,10 @@ import time
 import tkinter as tk
 import winsound
 from ctypes import wintypes
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
+
+from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
@@ -125,6 +128,19 @@ user32.GetRawInputData.restype = wintypes.UINT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 shell32.ShellExecuteW.argtypes = [
     wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
@@ -289,6 +305,23 @@ def is_maple_active():
     return buf.value == TARGET_WND_TITLE
 
 
+def maple_rect():
+    """메이플 창의 게임 화면 영역 (x, y, 너비, 높이). 없거나 최소화면 None."""
+    if is_maple_active():
+        hwnd = user32.GetForegroundWindow()
+    else:
+        hwnd = user32.FindWindowW(None, TARGET_WND_TITLE)
+    if not hwnd or user32.IsIconic(hwnd):
+        return None
+    rect, origin = wintypes.RECT(), wintypes.POINT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    user32.ClientToScreen(hwnd, ctypes.byref(origin))
+    if rect.right <= 0 or rect.bottom <= 0:
+        return None
+    return origin.x, origin.y, rect.right, rect.bottom
+
+
 # =========================================================
 # 음성
 # =========================================================
@@ -358,7 +391,7 @@ def synthesize(texts):
 
 
 class Player(threading.Thread):
-    """음성을 차례로 재생. 동시에 끝난 타이머도 서로 끊지 않는다."""
+    """소리를 차례로 재생. 동시에 끝난 타이머도 서로 끊지 않는다."""
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -366,6 +399,18 @@ class Player(threading.Thread):
 
     def play(self, path):
         self._queue.put(path)
+
+    def play_skill(self, skill):
+        """효과음 → 음성 순서. 재생할 소리가 있으면 True."""
+        paths = []
+        if skill["effect_on"]:
+            paths.append(effect_path(skill["effect"]))
+        if skill["voice"]:
+            paths.append(sound_path(skill["name"]))
+        paths = [p for p in paths if os.path.exists(p)]
+        for path in paths:
+            self.play(path)
+        return bool(paths)
 
     def clear(self):
         try:
@@ -389,9 +434,9 @@ class Player(threading.Thread):
 
 
 class Engine(threading.Thread):
-    def __init__(self, play):
+    def __init__(self, on_done):
         super().__init__(daemon=True)
-        self._play = play
+        self._on_done = on_done
         self._lock = threading.Lock()
         self._skills = []
         self._deadlines = []
@@ -439,20 +484,132 @@ class Engine(threading.Thread):
                 for i, d in enumerate(self._deadlines):
                     if d is not None and now >= d:
                         self._deadlines[i] = None
-                        self._play(sound_path(self._skills[i]["name"]))
+                        self._on_done(self._skills[i])
+
+
+# =========================================================
+# 시각효과 (메이플 창 위에 글자 표시)
+# =========================================================
+
+
+class Overlay:
+    """클릭이 통과하고 포커스를 뺏지 않는 투명 창에 스킬 이름을 띄운다."""
+
+    TEXT_HEIGHT = 0.20  # 게임 창 높이 대비 글자 높이
+    SHOW_SECONDS = 1.6
+    FADE_SECONDS = 0.4
+    COLOR = "#FFE14D"
+    OUTLINE = "#000000"
+    CLEAR = "#010101"  # 이 색은 투명하게 처리된다 (외곽선과 비슷해야 테두리가 깨끗함)
+    HIDDEN = "1x1+-32000+-32000"
+
+    def __init__(self, root):
+        self.messages = []  # [(이름, 사라질 시각)]
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.geometry(self.HIDDEN)
+        self.win.configure(bg=self.CLEAR)
+        self.win.attributes("-topmost", True, "-transparentcolor", self.CLEAR)
+        self.canvas = tk.Canvas(self.win, bg=self.CLEAR, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.font = tkfont.Font(root=root, family="맑은 고딕", weight="bold", size=-10)
+        self.win.update_idletasks()
+        self.hwnd = user32.GetAncestor(self.win.winfo_id(), 2)  # GA_ROOT
+        # LAYERED | TRANSPARENT(클릭 통과) | TOOLWINDOW | NOACTIVATE
+        style = user32.GetWindowLongW(self.hwnd, -20)
+        user32.SetWindowLongW(
+            self.hwnd, -20, style | 0x80000 | 0x20 | 0x80 | 0x08000000
+        )
+
+    def show(self, name):
+        """메이플 창이 없으면 False."""
+        if maple_rect() is None:
+            return False
+        self.messages = [m for m in self.messages if m[0] != name]
+        self.messages.append((name, time.monotonic() + self.SHOW_SECONDS))
+        self._draw()
+        return True
+
+    def clear(self):
+        if self.messages:
+            self.messages = []
+            self._hide()
+
+    def update(self):
+        if not self.messages:
+            return
+        now = time.monotonic()
+        alive = [m for m in self.messages if m[1] > now]
+        if len(alive) != len(self.messages):
+            self.messages = alive
+            if not alive:
+                self._hide()
+                return
+            self._draw()
+        left = max(m[1] for m in alive) - now
+        self.win.attributes("-alpha", min(1.0, left / self.FADE_SECONDS))
+
+    def _hide(self):
+        self.canvas.delete("all")
+        self.win.geometry(self.HIDDEN)
+
+    def _draw(self):
+        rect = maple_rect()
+        if rect is None:
+            self.messages = []
+            self._hide()
+            return
+        x, y, w, h = rect
+        names = [m[0] for m in self.messages]
+        # 기본은 창 높이의 20%. 창 밖으로 넘칠 때만 줄인다
+        size = max(8, round(h * self.TEXT_HEIGHT))
+        self.font.configure(size=-size)
+        widest = max(self.font.measure(n) for n in names)
+        fit = min(1.0, w * 0.96 / max(1, widest), h * 0.96 / (size * 1.15 * len(names)))
+        if fit < 1.0:
+            size = max(8, int(size * fit))
+            self.font.configure(size=-size)
+
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.attributes("-alpha", 1.0)
+        self.canvas.delete("all")
+        edge = max(2, size // 24)
+        line = size * 1.15
+        top = h / 2 - line * (len(names) - 1) / 2
+        for i, name in enumerate(names):
+            cy = top + line * i
+            for dx in (-edge, 0, edge):
+                for dy in (-edge, 0, edge):
+                    if dx or dy:
+                        self.canvas.create_text(
+                            w / 2 + dx, cy + dy, text=name,
+                            font=self.font, fill=self.OUTLINE,
+                        )
+            self.canvas.create_text(
+                w / 2, cy, text=name, font=self.font, fill=self.COLOR
+            )
+        # 맨 위로 (NOSIZE | NOMOVE | NOACTIVATE)
+        user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
 
 
 # =========================================================
 # 설정 파일
 # =========================================================
 
+
+
+def new_skill(name=""):
+    return {
+        "key": None, "name": name, "seconds": None,
+        "voice": True, "effect_on": False, "effect": DEFAULT_EFFECT,
+    }
+
+
 DEFAULT_CONFIG = {
     "maple_only": True,
-    "skills": [
-        {"key": None, "name": "야누스", "seconds": None},
-        {"key": None, "name": "에르다 파운틴", "seconds": None},
-        {"key": None, "name": "메일스트롬", "seconds": None},
-    ],
+    "sound_on": True,
+    "visual_on": True,
+    "skills": [new_skill(n) for n in ("야누스", "에르다 파운틴", "메일스트롬")],
 }
 
 
@@ -461,10 +618,22 @@ def load_config():
         with open(CONFIG_PATH, encoding="utf-8") as f:
             data = json.load(f)
         skills = [
-            {"key": int(s["key"]), "name": str(s["name"]), "seconds": float(s["seconds"])}
+            {
+                "key": int(s["key"]), "name": str(s["name"]),
+                "seconds": float(s["seconds"]),
+                # 아래는 예전 버전 설정에는 없는 값
+                "voice": bool(s.get("voice", True)),
+                "effect_on": bool(s.get("effect_on", False)),
+                "effect": s["effect"] if s.get("effect") in NAMES else DEFAULT_EFFECT,
+            }
             for s in data["skills"]
         ]
-        return {"maple_only": bool(data["maple_only"]), "skills": skills}, True
+        return {
+            "maple_only": bool(data["maple_only"]),
+            "sound_on": bool(data.get("sound_on", True)),
+            "visual_on": bool(data.get("visual_on", True)),
+            "skills": skills,
+        }, True
     except FileNotFoundError:
         return DEFAULT_CONFIG, False
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -500,18 +669,31 @@ class Row:
         self.sec_entry = ttk.Entry(
             parent, textvariable=self.seconds, width=8, justify="right"
         )
+        self.voice = tk.BooleanVar(value=skill["voice"])
+        self.voice_chk = ttk.Checkbutton(
+            parent, text="보이스", variable=self.voice, command=app.mark_dirty
+        )
+        self.effect_on = tk.BooleanVar(value=skill["effect_on"])
+        self.effect_chk = ttk.Checkbutton(
+            parent, text="효과음", variable=self.effect_on, command=app.mark_dirty
+        )
+        self.effect = skill["effect"]
+        self.effect_btn = ttk.Button(
+            parent, text=NAMES[self.effect], width=24,
+            command=lambda: app.pick_effect(self),
+        )
         self.left = ttk.Label(
             parent, text="-", width=7, anchor="e", font=("맑은 고딕", 14, "bold")
         )
         self.play_btn = ttk.Button(
-            parent, text="듣기", width=5, command=lambda: app.preview(self)
+            parent, text="미리보기", width=8, command=lambda: app.preview(self)
         )
         self.del_btn = ttk.Button(
             parent, text="삭제", width=5, command=lambda: app.remove_row(self)
         )
         self.widgets = [
             self.key_btn, self.name_entry, self.sec_entry,
-            self.left, self.play_btn, self.del_btn,
+            self.voice_chk, self.effect_chk, self.effect_btn, self.left, self.play_btn, self.del_btn,
         ]
         self.name.trace_add("write", lambda *_: app.mark_dirty())
         self.seconds.trace_add("write", lambda *_: app.mark_dirty())
@@ -525,17 +707,87 @@ class Row:
             w.destroy()
 
 
+class EffectPicker:
+    """효과음 고르기 창. 누르면 바로 들려준다."""
+
+    def __init__(self, app, row):
+        self.app = app
+        self.row = row
+        win = self.win = tk.Toplevel(app.root)
+        win.title("효과음 고르기")
+        win.transient(app.root)
+        win.resizable(False, False)
+        win.geometry(f"+{app.root.winfo_rootx() + 60}+{app.root.winfo_rooty() + 20}")
+        ttk.Label(win, text="누르면 들려줍니다. 마음에 들면 선택을 누르세요.").pack(
+            anchor="w", padx=12, pady=(12, 6)
+        )
+        body = ttk.Frame(win)
+        body.pack(padx=12)
+        bar = ttk.Scrollbar(body)
+        self.tree = ttk.Treeview(
+            body, show="tree", selectmode="browse", height=18, yscrollcommand=bar.set
+        )
+        bar.configure(command=self.tree.yview)
+        self.tree.column("#0", width=340)
+        self.tree.pack(side="left")
+        bar.pack(side="right", fill="y")
+        for n, (category, items) in enumerate(CATEGORIES.items()):
+            node = self.tree.insert(
+                "", "end", iid=f"category{n}", text=f"{category}  {len(items)}개"
+            )
+            for effect_id, name in items:
+                self.tree.insert(node, "end", iid=effect_id, text=name)
+        self.tree.see(row.effect)
+        self.tree.selection_set(row.effect)
+        self.tree.focus(row.effect)
+        # 처음 선택 표시로는 소리를 내지 않는다
+        win.after_idle(
+            lambda: self.tree.bind("<<TreeviewSelect>>", lambda e: self.listen())
+        )
+        self.tree.bind("<Double-1>", lambda e: self.choose())
+        buttons = ttk.Frame(win)
+        buttons.pack(fill="x", padx=12, pady=12)
+        ttk.Button(buttons, text="다시 듣기", command=self.listen).pack(side="left")
+        ttk.Button(buttons, text="취소", command=win.destroy).pack(side="right")
+        ttk.Button(buttons, text="선택", command=self.choose).pack(
+            side="right", padx=(0, 6)
+        )
+        win.grab_set()
+        self.tree.focus_set()
+
+    def selected(self):
+        chosen = self.tree.selection()
+        return chosen[0] if chosen and chosen[0] in NAMES else None
+
+    def listen(self):
+        effect_id = self.selected()
+        if effect_id:
+            self.app.player.clear()
+            self.app.player.play(effect_path(effect_id))
+
+    def choose(self):
+        effect_id = self.selected()
+        if not effect_id:
+            return
+        self.row.effect = effect_id
+        self.row.effect_btn.configure(text=NAMES[effect_id])
+        self.row.effect_on.set(True)
+        self.win.destroy()
+        self.app.mark_dirty()
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.rows = []
         self.saved = None  # 저장된 설정. 바꾼 내용이 있으면 None
+        self.on_disk = None  # 파일에 있는 설정
         self.busy = False
         self.capture = None  # (행, 안내 창)
         self.ui_queue = queue.Queue()  # 다른 스레드 → UI
 
         self.player = Player()
-        self.engine = Engine(self.player.play)
+        self.engine = Engine(self._on_done)
         self.listener = KeyListener(self._on_key)
         self.poller = KeyPoller(
             self._on_key,
@@ -549,7 +801,7 @@ class App:
 
         self.table = ttk.Frame(body)
         self.table.pack(fill="x")
-        for col, text in enumerate(["키", "스킬 이름 (읽어줄 말)", "초", "남은 시간"]):
+        for col, text in enumerate(["키", "스킬 이름 (읽어줄 말)", "초", "", "", "효과음 종류", "남은 시간"]):
             ttk.Label(self.table, text=text).grid(row=0, column=col, padx=4)
 
         opts = ttk.Frame(body)
@@ -569,17 +821,29 @@ class App:
         self.save_btn.pack(side="left", expand=True, fill="x", padx=(0, 4), ipady=5)
         self.start_btn = ttk.Button(actions, text="시작", command=self.toggle)
         self.start_btn.pack(side="left", expand=True, fill="x", padx=(4, 0), ipady=5)
+        self.visual_btn = ttk.Button(
+            actions, width=14, command=lambda: self.toggle_option("visual_on")
+        )
+        self.visual_btn.pack(side="right", padx=(4, 0), ipady=5)
+        self.sound_btn = ttk.Button(
+            actions, width=10, command=lambda: self.toggle_option("sound_on")
+        )
+        self.sound_btn.pack(side="right", padx=(12, 0), ipady=5)
 
         self.status = tk.StringVar()
         ttk.Label(body, textvariable=self.status).pack(anchor="w", pady=(8, 0))
 
         config, from_file = load_config()
         self.maple_only.set(config["maple_only"])
+        self.options = {k: config[k] for k in ("sound_on", "visual_on")}
+        if from_file:
+            self.on_disk = config
+        self.overlay = Overlay(root)
         for s in config["skills"]:
             self.rows.append(Row(self, s))
         self.layout_rows()
         if from_file and config["skills"] and all(
-            os.path.exists(sound_path(s["name"])) for s in config["skills"]
+            os.path.exists(sound_path(s["name"])) for s in config["skills"] if s["voice"]
         ):
             self.saved = config
             self.status.set("저장된 설정을 불러왔습니다. 시작을 누르세요.")
@@ -601,7 +865,7 @@ class App:
             row.place(i)
 
     def add_blank_row(self):
-        self.rows.append(Row(self, {"key": None, "name": "", "seconds": None}))
+        self.rows.append(Row(self, new_skill()))
         self.layout_rows()
         self.mark_dirty()
 
@@ -620,10 +884,9 @@ class App:
         running = self.engine.running
         edit = "disabled" if running or self.busy else "normal"
         for row in self.rows:
-            for w in (row.key_btn, row.name_entry, row.sec_entry, row.del_btn):
+            for w in (row.key_btn, row.name_entry, row.sec_entry, row.voice_chk,
+                      row.effect_chk, row.effect_btn, row.del_btn):
                 w.configure(state=edit)
-            has_sound = os.path.exists(sound_path(row.name.get().strip()))
-            row.play_btn.configure(state="normal" if has_sound else "disabled")
         for w in (self.add_btn, self.maple_chk, self.save_btn):
             w.configure(state=edit)
         can_start = running or (
@@ -633,6 +896,29 @@ class App:
             text="정지" if running else "시작",
             state="normal" if can_start else "disabled",
         )
+        on = self.options
+        self.sound_btn.configure(text="소리 켜짐" if on["sound_on"] else "소리 꺼짐")
+        self.visual_btn.configure(
+            text="시각효과 켜짐" if on["visual_on"] else "시각효과 꺼짐"
+        )
+
+    def toggle_option(self, name):
+        """소리·시각효과는 감지 중에도 바로 바뀌고, 따로 저장을 누르지 않아도 기억한다."""
+        self.options[name] = not self.options[name]
+        if not self.options["sound_on"]:
+            self.player.clear()
+        if not self.options["visual_on"]:
+            self.overlay.clear()
+        if self.on_disk is not None:
+            self.on_disk = {**self.on_disk, **self.options}
+            try:
+                save_config(self.on_disk)
+            except OSError as e:
+                self.status.set(f"켜짐/꺼짐 상태를 저장하지 못했습니다: {e}")
+        self.refresh_state()
+
+    def pick_effect(self, row):
+        EffectPicker(self, row)
 
     # ----- 키 지정 -----
 
@@ -692,6 +978,11 @@ class App:
         else:
             self.engine.on_key(key)
 
+    def _on_done(self, skill):  # 타이머 스레드
+        if self.options["sound_on"]:
+            self.player.play_skill(skill)
+        self.ui_queue.put(("show", skill["name"]))
+
     # ----- 저장 / 시작 -----
 
     def read_rows(self):
@@ -712,7 +1003,11 @@ class App:
                 seconds = 0
             if not (math.isfinite(seconds) and seconds > 0):
                 raise ValueError(f"{label}: 초는 0보다 큰 숫자로 입력하세요.")
-            skills.append({"key": row.key, "name": name, "seconds": seconds})
+            skills.append({
+                "key": row.key, "name": name, "seconds": seconds,
+                "voice": row.voice.get(), "effect_on": row.effect_on.get(),
+                "effect": row.effect,
+            })
         if not skills:
             raise ValueError("스킬을 하나 이상 입력하세요.")
         return skills
@@ -729,15 +1024,22 @@ class App:
             row.destroy()
         self.layout_rows()
 
-        config = {"maple_only": self.maple_only.get(), "skills": skills}
+        config = {
+            "maple_only": self.maple_only.get(), **self.options, "skills": skills,
+        }
+        try:
+            save_config(config)
+        except OSError as e:
+            messagebox.showerror("저장", f"저장하지 못했습니다.\n{e}")
+            return
+        self.on_disk = config
         self.busy = True
         self.status.set("음성을 만드는 중...")
         self.refresh_state()
 
         def work():
             try:
-                save_config(config)
-                synthesize([s["name"] for s in skills])
+                synthesize([s["name"] for s in skills if s["voice"]])
                 self.ui_queue.put(("saved", config))
             except Exception as e:
                 self.ui_queue.put(("save_failed", str(e)))
@@ -748,6 +1050,7 @@ class App:
         if self.engine.running:
             self.engine.stop_timers()
             self.player.clear()
+            self.overlay.clear()
             self.status.set("정지했습니다.")
         else:
             self.engine.start_timers(self.saved["skills"], self.saved["maple_only"])
@@ -756,7 +1059,19 @@ class App:
         self.refresh_state()
 
     def preview(self, row):
-        self.player.play(sound_path(row.name.get().strip()))
+        """소리·시각효과의 켜짐/꺼짐과 상관없이 이 줄의 알림을 보여준다."""
+        name = row.name.get().strip()
+        self.player.play_skill({
+            "name": name, "voice": row.voice.get(),
+            "effect_on": row.effect_on.get(), "effect": row.effect,
+        })
+        notes = []
+        if row.voice.get() and not os.path.exists(sound_path(name)):
+            notes.append("보이스는 저장한 뒤에 들을 수 있습니다.")
+        if name and not self.overlay.show(name):
+            notes.append("글자는 메이플 창이 떠 있을 때 표시됩니다.")
+        if notes:
+            self.status.set(" ".join(notes))
 
     # ----- 화면 갱신 -----
 
@@ -773,6 +1088,9 @@ class App:
                 if kind == "key":
                     if self.capture:
                         self.end_capture(value)
+                elif kind == "show":
+                    if self.engine.running and self.options["visual_on"]:
+                        self.overlay.show(value)
                 elif kind == "saved":
                     self.busy = False
                     self.saved = value
@@ -780,12 +1098,13 @@ class App:
                     self.refresh_state()
                 elif kind == "save_failed":
                     self.busy = False
-                    self.status.set("저장하지 못했습니다.")
+                    self.status.set("음성을 만들지 못했습니다.")
                     self.refresh_state()
-                    messagebox.showerror("저장", f"저장하지 못했습니다.\n{value}")
+                    messagebox.showerror("저장", f"음성을 만들지 못했습니다.\n{value}")
         except queue.Empty:
             pass
 
+        self.overlay.update()
         left = self.engine.remaining() if self.engine.running else []
         for i, row in enumerate(self.rows):
             value = left[i] if i < len(left) else None
@@ -809,7 +1128,7 @@ def main():
     if relaunch_as_admin():
         return
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # 모니터별 배율에서도 위치가 맞게
     except (AttributeError, OSError):
         pass
     root = tk.Tk()
