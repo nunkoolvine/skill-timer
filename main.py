@@ -26,6 +26,7 @@ from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 SOUND_DIR = os.path.join(APP_DIR, "sounds")
+LOG_PATH = os.path.join(APP_DIR, "overlay.log")  # 글자가 안 보일 때 원인 확인용
 TARGET_WND_TITLE = "MapleStory"
 VOICE_RATE = 1  # 말 속도 (-10 ~ 10)
 
@@ -141,6 +142,11 @@ user32.SetWindowPos.argtypes = [
     wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, ctypes.c_int, wintypes.UINT,
 ]
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 shell32.ShellExecuteW.argtypes = [
     wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
@@ -305,12 +311,22 @@ def is_maple_active():
     return buf.value == TARGET_WND_TITLE
 
 
+def is_exclusive_fullscreen():
+    """전체 화면 독점 모드(D3D)인지. 이때는 다른 창을 게임 위에 띄울 수 없다."""
+    state = ctypes.c_int()
+    shell32.SHQueryUserNotificationState(ctypes.byref(state))
+    return state.value == 3  # QUNS_RUNNING_D3D_FULL_SCREEN
+
+
+def maple_hwnd():
+    if is_maple_active():
+        return user32.GetForegroundWindow()
+    return user32.FindWindowW(None, TARGET_WND_TITLE)
+
+
 def maple_rect():
     """메이플 창의 게임 화면 영역 (x, y, 너비, 높이). 없거나 최소화면 None."""
-    if is_maple_active():
-        hwnd = user32.GetForegroundWindow()
-    else:
-        hwnd = user32.FindWindowW(None, TARGET_WND_TITLE)
+    hwnd = maple_hwnd()
     if not hwnd or user32.IsIconic(hwnd):
         return None
     rect, origin = wintypes.RECT(), wintypes.POINT()
@@ -501,13 +517,14 @@ class Overlay:
     COLOR = "#FFE14D"
     OUTLINE = "#000000"
     CLEAR = "#010101"  # 이 색은 투명하게 처리된다 (외곽선과 비슷해야 테두리가 깨끗함)
-    HIDDEN = "1x1+-32000+-32000"
+    HIDDEN = (-32000, -32000, 1, 1)
 
     def __init__(self, root):
         self.messages = []  # [(이름, 사라질 시각)]
+        self._log_at = None
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
-        self.win.geometry(self.HIDDEN)
+        self.win.geometry("1x1+-32000+-32000")
         self.win.configure(bg=self.CLEAR)
         self.win.attributes("-topmost", True, "-transparentcolor", self.CLEAR)
         self.canvas = tk.Canvas(self.win, bg=self.CLEAR, highlightthickness=0, bd=0)
@@ -528,6 +545,7 @@ class Overlay:
         self.messages = [m for m in self.messages if m[0] != name]
         self.messages.append((name, time.monotonic() + self.SHOW_SECONDS))
         self._draw()
+        self._log_at = time.monotonic() + 0.3
         return True
 
     def clear(self):
@@ -546,12 +564,16 @@ class Overlay:
                 self._hide()
                 return
             self._draw()
+        self._raise()  # 게임이 자기를 맨 위로 다시 올려도 가려지지 않게
+        if self._log_at and now >= self._log_at:
+            self._log_at = None
+            self._write_log()
         left = max(m[1] for m in alive) - now
         self.win.attributes("-alpha", min(1.0, left / self.FADE_SECONDS))
 
     def _hide(self):
         self.canvas.delete("all")
-        self.win.geometry(self.HIDDEN)
+        self._move(self.HIDDEN)
 
     def _draw(self):
         rect = maple_rect()
@@ -570,7 +592,7 @@ class Overlay:
             size = max(8, int(size * fit))
             self.font.configure(size=-size)
 
-        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self._move((x, y, w, h))
         self.win.attributes("-alpha", 1.0)
         self.canvas.delete("all")
         edge = max(2, size // 24)
@@ -588,8 +610,49 @@ class Overlay:
             self.canvas.create_text(
                 w / 2, cy, text=name, font=self.font, fill=self.COLOR
             )
-        # 맨 위로 (NOSIZE | NOMOVE | NOACTIVATE)
-        user32.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+
+    def _move(self, place):
+        # Tk 는 위치 변경을 나중에 처리하다가 빠뜨릴 때가 있어(글자 창이 화면 밖에
+        # 남음), 바로 처리시킨 뒤 Windows 에 위치를 직접 지정한다
+        x, y, w, h = self.place = place
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.update_idletasks()
+        self._raise()
+
+    def _raise(self):
+        # 정해진 위치에서 TOPMOST 끼리의 맨 앞으로 (NOACTIVATE)
+        user32.SetWindowPos(self.hwnd, -1, *self.place, 0x10)
+
+    def _write_log(self):
+        """메이플 창 상태와, 글자보다 위에 있는 창의 종류를 남긴다."""
+        def describe(hwnd):
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            r = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            style = user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF
+            ex = user32.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF
+            return (f"{cls.value} ({r.left},{r.top})-({r.right},{r.bottom}) "
+                    f"style={style:#x} ex={ex:#x}")
+
+        game = maple_hwnd()
+        lines = [
+            time.strftime("%Y-%m-%d %H:%M:%S"),
+            f"독점 전체 화면: {is_exclusive_fullscreen()} / "
+            f"관리자: {bool(shell32.IsUserAnAdmin())} / 메이플 영역: {maple_rect()}",
+            f"메이플: {describe(game) if game else '없음'}",
+            f"글자 창: {describe(self.hwnd)}",
+        ]
+        above, hwnd = [], user32.GetWindow(self.hwnd, 3)  # GW_HWNDPREV
+        while hwnd and len(above) < 50:
+            if user32.IsWindowVisible(hwnd):
+                above.append(f"  위에 있는 창: {describe(hwnd)}")
+            hwnd = user32.GetWindow(hwnd, 3)
+        try:
+            with open(LOG_PATH, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines + above) + "\n")
+        except OSError:
+            pass
 
 
 # =========================================================
@@ -1079,7 +1142,8 @@ class App:
         try:
             self.update_view()
         finally:
-            self.root.after(50, self.tick)  # 한 번 오류가 나도 갱신은 계속
+            # 한 번 오류가 나도 갱신은 계속. 글자가 떠 있을 때는 더 자주
+            self.root.after(15 if self.overlay.messages else 50, self.tick)
 
     def update_view(self):
         try:
@@ -1090,7 +1154,14 @@ class App:
                         self.end_capture(value)
                 elif kind == "show":
                     if self.engine.running and self.options["visual_on"]:
-                        self.overlay.show(value)
+                        if not self.overlay.show(value):
+                            self.status.set(f"{value}: 메이플 창을 찾지 못해 글자를 못 띄웠습니다.")
+                        elif is_exclusive_fullscreen():
+                            self.status.set(
+                                "메이플이 전체 화면이라 글자가 가려집니다. 창 모드로 바꿔 주세요."
+                            )
+                        else:
+                            self.status.set(f"{value}: 글자를 띄웠습니다.")
                 elif kind == "saved":
                     self.busy = False
                     self.saved = value
