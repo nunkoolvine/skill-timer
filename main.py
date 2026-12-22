@@ -45,6 +45,7 @@ RIM_TYPEKEYBOARD = 1
 RI_KEY_BREAK = 1
 RI_KEY_E0 = 2
 HWND_MESSAGE = -3
+INPUT_CLASS = "VineLabSkillTimerInput"  # 실행 중인 앱을 찾는 데도 쓴다
 
 WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
@@ -129,6 +130,18 @@ user32.GetRawInputData.restype = wintypes.UINT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [
+    wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR
+]
+user32.FindWindowExW.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [
+    wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+]
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
 user32.IsIconic.argtypes = [wintypes.HWND]
@@ -185,7 +198,7 @@ class KeyListener(threading.Thread):
         wc = WNDCLASSW()
         wc.lpfnWndProc = self._proc
         wc.hInstance = kernel32.GetModuleHandleW(None)
-        wc.lpszClassName = "VineLabSkillTimerInput"
+        wc.lpszClassName = INPUT_CLASS
         if not user32.RegisterClassW(ctypes.byref(wc)):
             raise ctypes.WinError(ctypes.get_last_error())
         hwnd = user32.CreateWindowExW(
@@ -1195,9 +1208,36 @@ def relaunch_as_admin():
     return shell32.ShellExecuteW(None, "runas", exe, f'"{script}"', APP_DIR, 1) > 32
 
 
+def close_previous():
+    """먼저 켜져 있던 이 앱을 끈다. 못 끄면 False.
+
+    이 앱만 만드는 창 종류로 찾으므로 다른 파이썬 프로그램은 건드리지 않는다.
+    """
+    pids, hwnd = set(), None
+    while True:
+        hwnd = user32.FindWindowExW(HWND_MESSAGE, hwnd, INPUT_CLASS, None)
+        if not hwnd:
+            break
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value and pid.value != os.getpid():
+            pids.add(pid.value)
+    ok = True
+    for pid in pids:
+        handle = kernel32.OpenProcess(0x0001 | 0x00100000, False, pid)  # 종료 | 대기
+        if not handle:
+            ok = False
+            continue
+        kernel32.TerminateProcess(handle, 0)
+        ok = kernel32.WaitForSingleObject(handle, 3000) == 0 and ok
+        kernel32.CloseHandle(handle)
+    return ok
+
+
 def main():
     if relaunch_as_admin():
         return
+    closed = close_previous()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # 모니터별 배율에서도 위치가 맞게
     except (AttributeError, OSError):
@@ -1206,6 +1246,8 @@ def main():
     app = App(root)
     if not shell32.IsUserAnAdmin():
         app.status.set("관리자 권한이 아니라서 게임 중 키 감지가 안 될 수 있습니다.")
+    if not closed:
+        app.status.set("먼저 켜져 있던 창을 끄지 못했습니다. 직접 닫아 주세요.")
     root.mainloop()
 
 
