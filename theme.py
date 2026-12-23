@@ -134,6 +134,24 @@ class Theme:
 
         return self._png(w, h, pixel)
 
+    def chevron(self, color, w=10, h=6):
+        """아래를 가리키는 작은 삼각형 (드롭다운 표시)."""
+        w, h = self.px(w), self.px(h)
+        rgb = _rgb(color)
+        steps = 4  # 가장자리를 부드럽게: 픽셀을 4x4 로 나눠 덮는 비율을 센다
+
+        def pixel(x, y):
+            inside = 0
+            for i in range(steps):
+                for j in range(steps):
+                    sx = x - 0.5 + (i + 0.5) / steps
+                    sy = y - 0.5 + (j + 0.5) / steps
+                    half = w / 2 * (1 - sy / h)  # 위는 넓고 아래로 갈수록 좁다
+                    inside += 0 <= sy <= h and abs(sx - w / 2) <= half
+            return (*rgb, 255 * inside / steps ** 2)
+
+        return self._png(w, h, pixel)
+
     # ----- 스타일 -----
 
     def _element(self, style, name, default, *states, radius=8, pad=(12, 7), lip=False):
@@ -186,7 +204,9 @@ class Theme:
         style.configure("Hint.TLabel", background=FIELD, foreground=FAINT, font=body)
         style.configure("Status.TLabel", foreground=MUTED, font=body)
         style.configure("Big.TLabel", font=self.font(15, "bold"))
-        for name, color in (("Idle", FAINT), ("Run", ACCENT), ("Urgent", URGENT)):
+        # Blink: 반복 알림이 깜빡일 때 꺼진 쪽 (크기는 Urgent 와 같게)
+        for name, color in (("Idle", FAINT), ("Run", ACCENT), ("Urgent", URGENT),
+                            ("Blink", FAINT)):
             style.configure(
                 f"{name}.Time.TLabel", background=CARD, foreground=color,
                 font=self.font(22 if name != "Idle" else 11, "bold"),
@@ -215,8 +235,16 @@ class Theme:
         self._button(style, "On.TButton", BG, (TINT, ACCENT, ACCENT_HOVER),
                      ("#4b4533", ACCENT_HOVER, ACCENT_HOVER), (CARD, CARD, FAINT), body,
                      pad=(12, 10), radius=10)
+        # 반복: 켜짐보다 한 단계 센 상태라 단풍색으로 꽉 채운다
+        self._button(style, "Repeat.TButton", BG, (ACCENT, ACCENT, ON_ACCENT),
+                     (ACCENT_HOVER, ACCENT_HOVER, ON_ACCENT), (CARD, CARD, FAINT),
+                     body, pad=(12, 10), radius=10)  # 굵게 하면 버튼 폭이 바뀐다
         self._button(style, "Off.TButton", BG, (BG, LINE, MUTED), (CARD, LINE, TEXT),
                      (CARD, CARD, FAINT), body, pad=(12, 10), radius=10)
+
+        # 바탕에 묻히는 버튼 (프리셋 삭제처럼 자주 안 쓰는 것)
+        self._button(style, "Quiet.TButton", BG, (BG, BG, MUTED), (CARD, CARD, TEXT),
+                     (BG, BG, RAISED), body, pad=(10, 10), radius=10)
 
         # 빈 자리처럼 보이는 추가 칸
         self._button(style, "Add.TButton", BG, (BG, RAISED, MUTED), (CARD, LINE, TEXT),
@@ -234,6 +262,31 @@ class Theme:
                         selectbackground=ACCENT, selectforeground=ON_ACCENT)
         style.map("TEntry", background=[], foreground=[("disabled", TEXT)],
                   selectbackground=[], selectforeground=[])
+
+        # 프리셋 드롭다운: 입력칸과 같은 상자에 ▾ 표시. 감지 중에는 고를 수 없다
+        style.element_create(
+            "Preset.arrow", "image", self.chevron(MUTED),
+            ("disabled", self.chevron(FAINT)), ("active", self.chevron(TEXT)),
+            sticky="", padding=(self.px(10), 0, self.px(4), 0),
+        )
+        style.layout("Preset.TCombobox", [("Field.face", {"sticky": "nswe", "children": [
+            ("Preset.arrow", {"side": "right", "sticky": ""}),
+            ("Combobox.textarea", {"sticky": "nswe"})]})])
+        style.configure("Preset.TCombobox", background=BG, foreground=TEXT,
+                        padding=(self.px(4), self.px(4)), selectforeground=TEXT)
+        # 고른 이름이 선택 영역처럼 칠해지지 않게 한다
+        style.map("Preset.TCombobox", background=[], foreground=[("disabled", TEXT)],
+                  fieldbackground=[], selectforeground=[],
+                  selectbackground=[("disabled", CARD), ("!disabled", FIELD)])
+        # 펼쳤을 때 나오는 목록
+        for option, value in (
+            ("background", CARD), ("foreground", TEXT), ("selectBackground", ACCENT),
+            ("selectForeground", ON_ACCENT), ("borderWidth", 0), ("relief", "flat"),
+            ("highlightThickness", 0), ("activeStyle", "none"), ("font", self.font(11)),
+        ):
+            self.root.option_add(f"*TCombobox*Listbox.{option}", value)
+
+        style.configure("Error.TLabel", foreground=URGENT, font=small)
 
         # 스위치
         style.element_create(

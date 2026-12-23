@@ -432,6 +432,11 @@ class Player(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self._queue = queue.Queue()
+        self._playing = False
+
+    def idle(self):
+        """재생 중이거나 기다리는 소리가 없으면 True. 반복 알림이 쌓이지 않게 쓴다."""
+        return not self._playing and self._queue.empty()
 
     def play(self, path):
         self._queue.put(path)
@@ -458,10 +463,13 @@ class Player(threading.Thread):
     def run(self):
         while True:
             path = self._queue.get()
+            self._playing = True
             try:
                 winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
             except RuntimeError:
                 winsound.MessageBeep()
+            finally:
+                self._playing = self._queue.qsize() > 0
 
 
 # =========================================================
@@ -470,12 +478,23 @@ class Player(threading.Thread):
 
 
 class Engine(threading.Thread):
-    def __init__(self, on_done):
+    """스킬별 타이머. 0초가 되면 on_done(스킬, 처음인지)를 부른다.
+
+    반복 알림이 켜져 있으면(repeat() 가 True) 그 키를 다시 누를 때까지
+    REPEAT_SECONDS 마다 on_done 을 다시 부르고, 키를 누르면 on_answered(스킬)을 부른다.
+    """
+
+    REPEAT_SECONDS = 2.5
+
+    def __init__(self, on_done, on_answered, repeat):
         super().__init__(daemon=True)
         self._on_done = on_done
+        self._on_answered = on_answered
+        self._repeat = repeat
         self._lock = threading.Lock()
         self._skills = []
         self._deadlines = []
+        self._rings = []  # 반복 알림 중이면 다음에 울릴 시각
         self._maple_only = True
         self.running = False
 
@@ -483,6 +502,7 @@ class Engine(threading.Thread):
         with self._lock:
             self._skills = [dict(s) for s in skills]
             self._deadlines = [None] * len(skills)
+            self._rings = [None] * len(skills)
             self._maple_only = maple_only
             self.running = True
 
@@ -490,6 +510,7 @@ class Engine(threading.Thread):
         with self._lock:
             self.running = False
             self._deadlines = [None] * len(self._skills)
+            self._rings = [None] * len(self._skills)
 
     def on_key(self, key):
         with self._lock:
@@ -501,6 +522,14 @@ class Engine(threading.Thread):
             now = time.monotonic()
             for i in hits:
                 self._deadlines[i] = now + self._skills[i]["seconds"]
+                if self._rings[i] is not None:
+                    self._rings[i] = None
+                    self._on_answered(self._skills[i])
+
+    def ringing(self):
+        """스킬별로 반복 알림 중인지."""
+        with self._lock:
+            return [r is not None for r in self._rings]
 
     def keys(self):
         with self._lock:
@@ -524,7 +553,16 @@ class Engine(threading.Thread):
                 for i, d in enumerate(self._deadlines):
                     if d is not None and now >= d:
                         self._deadlines[i] = None
-                        self._on_done(self._skills[i])
+                        if self._repeat():
+                            self._rings[i] = now + self.REPEAT_SECONDS
+                        self._on_done(self._skills[i], True)
+                    elif self._rings[i] is not None and now >= self._rings[i]:
+                        if not self._repeat():  # 반복을 껐으면 멈춘다
+                            self._rings[i] = None
+                            self._on_answered(self._skills[i])
+                            continue
+                        self._rings[i] = now + self.REPEAT_SECONDS
+                        self._on_done(self._skills[i], False)
 
 
 # =========================================================
@@ -569,12 +607,13 @@ class Overlay:
         dark = 0.299 * r + 0.587 * g + 0.114 * b < 70
         self.outline = "#ffffff" if dark else "#000000"
 
-    def show(self, name):
-        """메이플 창이 없으면 False."""
+    def show(self, name, hold=False):
+        """메이플 창이 없으면 False. hold 면 drop(name) 할 때까지 남긴다."""
         if maple_rect() is None:
             return False
         self.messages = [m for m in self.messages if m[0] != name]
-        self.messages.append((name, time.monotonic() + self.SHOW_SECONDS))
+        until = math.inf if hold else time.monotonic() + self.SHOW_SECONDS
+        self.messages.append((name, until))
         self._draw()
         self._log_at = time.monotonic() + 0.3
         return True
@@ -583,6 +622,22 @@ class Overlay:
         if self.messages:
             self.messages = []
             self._hide()
+
+    def drop(self, name):
+        """남겨 둔 글자 하나를 내린다."""
+        alive = [m for m in self.messages if m[0] != name]
+        if len(alive) == len(self.messages):
+            return
+        self.messages = alive
+        if alive:
+            self._draw()
+        else:
+            self._hide()
+
+    def release(self):
+        """남겨 둔 글자를 모두 보통 글자처럼 곧 사라지게 한다 (반복을 껐을 때)."""
+        until = time.monotonic() + self.SHOW_SECONDS
+        self.messages = [(n, min(t, until)) for n, t in self.messages]
 
     def update(self):
         if not self.messages:
@@ -699,37 +754,73 @@ def new_skill(name=""):
     }
 
 
+FIRST_PRESET = "기본 프리셋"
+PRESET_NAME_MAX = 16
+
+# 처음 켰을 때: 카드는 예시 이름으로 채워 두지만, 저장된 스킬은 아직 없다
 DEFAULT_CONFIG = {
     "maple_only": True,
-    "sound_on": True,
-    "visual_on": True,
+    "sound": "on",
+    "visual": "on",
     "text_color": DEFAULT_COLOR,
+    "presets": [{"name": FIRST_PRESET, "skills": []}],
+    "preset": 0,
     "skills": [new_skill(n) for n in ("야누스", "에르다 파운틴", "메일스트롬")],
 }
+
+
+def read_skills(items):
+    return [
+        {
+            "key": int(s["key"]), "name": str(s["name"]),
+            "seconds": float(s["seconds"]),
+            # 아래는 예전 버전 설정에는 없는 값
+            "voice": bool(s.get("voice", True)),
+            "effect_on": bool(s.get("effect_on", False)),
+            "effect": s["effect"] if s.get("effect") in NAMES else DEFAULT_EFFECT,
+        }
+        for s in items
+    ]
+
+
+MODES = ("on", "repeat", "off")  # 버튼을 누를 때마다 이 순서로 바뀐다
+MODE_NAMES = {"on": "켜짐", "repeat": "반복", "off": "꺼짐"}
+
+
+def read_mode(data, name):
+    """소리·시각효과의 켜짐/반복/꺼짐. 예전 설정에는 켜짐/꺼짐(sound_on)만 있다."""
+    mode = data.get(f"{name}_mode")
+    if mode in MODES:
+        return mode
+    return "on" if data.get(f"{name}_on", True) else "off"
 
 
 def load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             data = json.load(f)
-        skills = [
-            {
-                "key": int(s["key"]), "name": str(s["name"]),
-                "seconds": float(s["seconds"]),
-                # 아래는 예전 버전 설정에는 없는 값
-                "voice": bool(s.get("voice", True)),
-                "effect_on": bool(s.get("effect_on", False)),
-                "effect": s["effect"] if s.get("effect") in NAMES else DEFAULT_EFFECT,
-            }
-            for s in data["skills"]
-        ]
+        if "presets" in data:
+            presets = [
+                {"name": str(p["name"])[:PRESET_NAME_MAX] or FIRST_PRESET,
+                 "skills": read_skills(p["skills"])}
+                for p in data["presets"]
+            ]
+        else:  # 프리셋이 없던 예전 버전 설정
+            presets = [{"name": FIRST_PRESET, "skills": read_skills(data["skills"])}]
+        if not presets:
+            presets = [{"name": FIRST_PRESET, "skills": []}]
+        current = data.get("preset", 0)
+        if not isinstance(current, int) or not 0 <= current < len(presets):
+            current = 0
         color = str(data.get("text_color", "")).lower()
         return {
             "maple_only": bool(data["maple_only"]),
-            "sound_on": bool(data.get("sound_on", True)),
-            "visual_on": bool(data.get("visual_on", True)),
+            "sound": read_mode(data, "sound"),
+            "visual": read_mode(data, "visual"),
             "text_color": color if re.fullmatch("#[0-9a-f]{6}", color) else DEFAULT_COLOR,
-            "skills": skills,
+            "presets": presets,
+            "preset": current,
+            "skills": presets[current]["skills"],
         }, True
     except FileNotFoundError:
         return DEFAULT_CONFIG, False
@@ -877,6 +968,7 @@ class Row:
             self.live_play_btn.grid_remove()
             self.left.grid_remove()
             self.left.configure(text="")
+            self._shown = None
             self.middle.grid()
             self.low.grid()
             self.bar.coords(self.fill, 0, 0, 0, 0)
@@ -894,16 +986,24 @@ class Row:
     def place(self, index):
         self.app.put_card(self.card, index)
 
-    def show_left(self, value, total):
-        """남은 초를 숫자와 막대로 표시. value 가 None 이면 키를 기다리는 중."""
-        if value is None:
+    def show_left(self, value, total, ringing=False):
+        """남은 초를 숫자와 막대로 표시. value 가 None 이면 키를 기다리는 중.
+
+        ringing: 반복 알림 중. 키를 누를 때까지 '알림'과 막대가 깜빡인다.
+        """
+        if ringing:
+            blink = int(time.monotonic() * 2) % 2 == 0
+            text, kind, part = "알림", "Urgent" if blink else "Blink", 1 if blink else 0
+        elif value is None:
             text, kind, part = "대기", "Idle", 0
         else:
             text = f"{math.ceil(value * 10) / 10:.1f}"
             kind = "Urgent" if value <= 5 else "Run"
             part = min(1, value / total)
-        if self.left.cget("text") == text:
+        shown = (text, kind)
+        if getattr(self, "_shown", None) == shown:
             return
+        self._shown = shown
         self.left.configure(text=text, style=f"{kind}.Time.TLabel")
         self.bar.itemconfigure(
             self.fill, fill=look.URGENT if kind == "Urgent" else look.ACCENT
@@ -1039,18 +1139,95 @@ class GuideWindow:
         win.focus_set()
 
 
+class NameDialog:
+    """프리셋 이름을 받는 창. 확인하면 result 에 (이름, 복사 여부)가 들어간다."""
+
+    def __init__(self, app, title, initial, taken, ask_copy=False):
+        self.taken = taken  # 다른 프리셋들이 쓰는 이름
+        self.result = None
+        win = self.win = tk.Toplevel(app.root)
+        win.title(title)
+        win.transient(app.root)
+        win.resizable(False, False)
+        win.configure(bg=look.BG)
+        px = app.theme.px
+        win.geometry(f"+{app.root.winfo_rootx() + 80}+{app.root.winfo_rooty() + 60}")
+        ttk.Label(win, text=title, style="Big.TLabel").pack(
+            anchor="w", padx=px(24), pady=(px(20), 0)
+        )
+        ttk.Label(
+            win, text=f"캐릭터나 사냥터처럼 알아보기 쉬운 이름 (최대 {PRESET_NAME_MAX}자)",
+            style="Status.TLabel",
+        ).pack(anchor="w", padx=px(24), pady=(px(4), px(14)))
+        self.name = tk.StringVar(value=initial)
+        self.name.trace_add("write", lambda *_: self.check())
+        entry = ttk.Entry(win, textvariable=self.name, width=28, font=app.theme.font(12, "bold"))
+        entry.pack(fill="x", padx=px(24))
+        self.error = ttk.Label(win, text="", style="Error.TLabel")
+        self.error.pack(anchor="w", padx=px(24), pady=(px(6), 0))
+        self.copy = tk.BooleanVar(value=True)
+        if ask_copy:
+            ttk.Checkbutton(
+                win, text="  지금 프리셋의 스킬을 복사해서 시작", variable=self.copy
+            ).pack(anchor="w", padx=px(24), pady=(px(8), 0))
+        buttons = ttk.Frame(win)
+        buttons.pack(fill="x", padx=px(24), pady=(px(18), px(22)))
+        ttk.Button(
+            buttons, text="취소", command=win.destroy, style="Tool.TButton", width=8
+        ).pack(side="right", fill="y")
+        self.ok_btn = ttk.Button(
+            buttons, text="확인", command=self.ok, style="Start.TButton", width=10
+        )
+        self.ok_btn.pack(side="right", padx=(0, px(8)))
+        win.bind("<Return>", lambda e: self.ok())
+        win.bind("<Escape>", lambda e: win.destroy())
+        app.theme.dark_title_bar(win)
+        self.check()
+        win.grab_set()
+        entry.focus_set()
+        entry.select_range(0, "end")
+        entry.icursor("end")
+        win.wait_window()
+
+    def problem(self):
+        name = self.name.get().strip()
+        if not name:
+            return "이름을 입력하세요."
+        if len(name) > PRESET_NAME_MAX:
+            return f"{PRESET_NAME_MAX}자까지 쓸 수 있습니다. (지금 {len(name)}자)"
+        if name in self.taken:
+            return "같은 이름의 프리셋이 있습니다."
+        return None
+
+    def check(self):
+        problem = self.problem()
+        # 빈 칸은 방금 지운 것일 수 있으니 빨간 글자 없이 버튼만 막는다
+        self.error.configure(text="" if not self.name.get().strip() else problem or "")
+        self.ok_btn.configure(state="disabled" if problem else "normal")
+
+    def ok(self):
+        if self.problem():
+            return
+        self.result = (self.name.get().strip(), self.copy.get())
+        self.win.destroy()
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.rows = []
         self.saved = None  # 저장된 설정. 바꾼 내용이 있으면 None
         self.on_disk = None  # 파일에 있는 설정
+        self.edited = False  # 카드를 고쳤는데 아직 저장하지 않았는지
         self.busy = False
         self.capture = None  # (행, 안내 창)
         self.ui_queue = queue.Queue()  # 다른 스레드 → UI
 
         self.player = Player()
-        self.engine = Engine(self._on_done)
+        self.engine = Engine(
+            self._on_done, self._on_answered,
+            lambda: "repeat" in (self.options["sound"], self.options["visual"]),
+        )
         self.listener = KeyListener(self._on_key)
         self.poller = KeyPoller(
             self._on_key,
@@ -1078,11 +1255,11 @@ class App:
         )
         self.color_btn.pack(side="right", padx=(px(8), 0))
         self.visual_btn = ttk.Button(
-            head, width=13, command=lambda: self.toggle_option("visual_on")
+            head, width=13, command=lambda: self.toggle_option("visual")
         )
         self.visual_btn.pack(side="right", padx=(px(8), 0))
         self.sound_btn = ttk.Button(
-            head, width=9, command=lambda: self.toggle_option("sound_on")
+            head, width=9, command=lambda: self.toggle_option("sound")
         )
         self.sound_btn.pack(side="right", padx=(px(12), 0))
         self.state_label = ttk.Label(head, style="Big.TLabel")
@@ -1091,6 +1268,32 @@ class App:
         ttk.Label(
             head, textvariable=self.status, style="Status.TLabel", wraplength=px(440)
         ).pack(anchor="w")
+
+        # 프리셋: 고르기 · 이름 변경 | 새로 만들기 · 삭제
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(0, px(14)))
+        ttk.Label(bar, text="프리셋", style="Status.TLabel").pack(
+            side="left", padx=(0, px(10))
+        )
+        self.preset_box = ttk.Combobox(
+            bar, state="readonly", width=18, style="Preset.TCombobox",
+            font=theme.font(11, "bold"),
+        )
+        self.preset_box.pack(side="left", fill="y")
+        self.preset_box.bind("<<ComboboxSelected>>", self.preset_picked)
+        self.preset_box.bind("<MouseWheel>", lambda e: "break")  # 휠로 실수로 바뀌지 않게
+        self.rename_btn = ttk.Button(
+            bar, text="이름 변경", command=self.rename_preset, style="Tool.TButton"
+        )
+        self.rename_btn.pack(side="left", fill="y", padx=(px(8), 0))
+        self.delete_btn = ttk.Button(
+            bar, text="삭제", command=self.delete_preset, style="Quiet.TButton", width=5
+        )
+        self.delete_btn.pack(side="right", fill="y")
+        self.new_btn = ttk.Button(
+            bar, text="+ 새 프리셋", command=self.new_preset, style="Tool.TButton"
+        )
+        self.new_btn.pack(side="right", fill="y", padx=(0, px(4)))
 
         # 가운데: 스킬 카드. 화면보다 길어지면 스크롤
         area = ttk.Frame(body)
@@ -1134,14 +1337,18 @@ class App:
 
         config, from_file = load_config()
         self.maple_only.set(config["maple_only"])
-        self.options = {k: config[k] for k in ("sound_on", "visual_on", "text_color")}
+        self.options = {k: config[k] for k in ("sound", "visual", "text_color")}
+        self.presets = [dict(p) for p in config["presets"]]  # 저장된 내용 기준
+        self.current = config["preset"]
         if from_file:
             self.on_disk = config
         self.overlay = Overlay(root)
         self.apply_color()
+        self.show_presets()
         for s in config["skills"]:
             self.rows.append(Row(self, s))
         self.layout_rows()
+        self.edited = not from_file  # 처음 켰을 때의 예시 카드는 아직 저장 전
         if from_file and config["skills"] and all(
             os.path.exists(sound_path(s["name"])) for s in config["skills"] if s["voice"]
         ):
@@ -1295,6 +1502,7 @@ class App:
 
     def mark_dirty(self):
         self.saved = None
+        self.edited = True
         self.status.set("바뀐 내용이 있습니다. 저장해야 시작할 수 있습니다.")
         self.refresh_state()
 
@@ -1305,8 +1513,13 @@ class App:
             for w in (row.key_btn, row.name_entry, row.sec_entry, row.voice_chk,
                       row.effect_chk, row.effect_btn, row.del_btn):
                 w.configure(state=edit)
-        for w in (self.add_btn, self.maple_chk, self.save_btn):
+        for w in (self.add_btn, self.maple_chk, self.save_btn,
+                  self.rename_btn, self.new_btn):
             w.configure(state=edit)
+        self.preset_box.configure(state="disabled" if edit == "disabled" else "readonly")
+        self.delete_btn.configure(
+            state="normal" if edit == "normal" and len(self.presets) > 1 else "disabled"
+        )
         can_start = running or (
             self.saved is not None and not self.busy
         )
@@ -1328,32 +1541,168 @@ class App:
             style="Stop.TButton" if running else "Start.TButton",
         )
         for button, label, name in (
-            (self.sound_btn, "소리", "sound_on"), (self.visual_btn, "시각효과", "visual_on"),
+            (self.sound_btn, "소리", "sound"), (self.visual_btn, "시각효과", "visual"),
         ):
-            on = self.options[name]
+            mode = self.options[name]
             button.configure(
-                text=f"{label} {'켜짐' if on else '꺼짐'}",
-                style="On.TButton" if on else "Off.TButton",
+                text=f"{label} {MODE_NAMES[mode]}",
+                style={"on": "On.TButton", "repeat": "Repeat.TButton",
+                       "off": "Off.TButton"}[mode],
             )
 
     def toggle_option(self, name):
-        """소리·시각효과는 감지 중에도 바로 바뀌고, 따로 저장을 누르지 않아도 기억한다."""
-        self.options[name] = not self.options[name]
-        if not self.options["sound_on"]:
+        """소리·시각효과: 켜짐 → 반복 → 꺼짐 순서로 바뀐다.
+
+        감지 중에도 바로 적용되고, 따로 저장을 누르지 않아도 기억한다.
+        """
+        mode = self.options[name] = MODES[(MODES.index(self.options[name]) + 1) % len(MODES)]
+        if self.options["sound"] == "off":
             self.player.clear()
-        if not self.options["visual_on"]:
+        if self.options["visual"] == "off":
             self.overlay.clear()
+        elif self.options["visual"] != "repeat":
+            self.overlay.release()  # 남겨 둔 글자는 곧 사라지게
         self.save_options()
         self.refresh_state()
+        label = "소리" if name == "sound" else "글자"
+        self.status.set({
+            "on": f"{label} 켜짐: 0초가 되면 한 번 알립니다.",
+            "repeat": f"{label} 반복: 0초가 된 뒤 그 스킬 키를 누를 때까지 계속 알립니다.",
+            "off": f"{label} 꺼짐: {label}로는 알리지 않습니다.",
+        }[mode])
 
     def save_options(self):
+        """소리·글자 색·프리셋 목록처럼 저장 버튼 없이 바로 기억하는 것들."""
         if self.on_disk is None:
             return  # 아직 저장한 적이 없으면 저장 버튼을 누를 때 함께 저장된다
-        self.on_disk = {**self.on_disk, **self.options}
         try:
-            save_config(self.on_disk)
+            config = self.disk_config(self.on_disk["maple_only"])
+            save_config(config)
+            self.on_disk = config
         except OSError as e:
             self.status.set(f"바뀐 설정을 저장하지 못했습니다: {e}")
+
+    def disk_config(self, maple_only):
+        presets = [{"name": p["name"], "skills": list(p["skills"])} for p in self.presets]
+        return {
+            "maple_only": maple_only, "text_color": self.options["text_color"],
+            "sound_mode": self.options["sound"], "visual_mode": self.options["visual"],
+            # 예전 버전은 켜짐/꺼짐만 안다
+            "sound_on": self.options["sound"] != "off",
+            "visual_on": self.options["visual"] != "off",
+            "presets": presets, "preset": self.current,
+            # 예전 버전으로 되돌려도 지금 프리셋은 쓸 수 있게 남겨 둔다
+            "skills": presets[self.current]["skills"],
+        }
+
+    # ----- 프리셋 -----
+
+    def show_presets(self):
+        self.preset_box.configure(values=[p["name"] for p in self.presets])
+        self.preset_box.current(self.current)
+        self.preset_box.selection_clear()
+
+    def preset_picked(self, _event):
+        index = self.preset_box.current()
+        self.root.focus_set()  # 고른 뒤 드롭다운에 포커스 테두리가 남지 않게
+        if index == self.current or not self.settle_edits("프리셋 바꾸기"):
+            self.show_presets()
+            return
+        self.switch_preset(index)
+
+    def settle_edits(self, title):
+        """저장하지 않은 카드가 있으면 물어본다. 계속해도 되면 True."""
+        if not self.edited:
+            return True
+        name = self.presets[self.current]["name"]
+        answer = messagebox.askyesnocancel(
+            title,
+            f"'{name}'에 저장하지 않은 내용이 있습니다.\n\n"
+            "예: 저장하고 넘어가기\n아니요: 고친 내용 버리기",
+            parent=self.root,
+        )
+        if answer is None:
+            return False
+        if answer:
+            try:
+                self.presets[self.current]["skills"] = self.read_rows()
+            except ValueError as e:
+                messagebox.showwarning(title, f"저장하지 못했습니다.\n{e}", parent=self.root)
+                return False
+        elif self.on_disk:
+            self.maple_only.set(self.on_disk["maple_only"])
+        return True
+
+    def switch_preset(self, index, message=None):
+        """index 번째 프리셋의 카드를 펼치고, 필요한 음성을 만든다."""
+        self.current = index
+        self.show_presets()
+        for row in self.rows:
+            row.destroy()
+        skills = self.presets[index]["skills"]
+        self.rows = [Row(self, s) for s in skills]
+        self.layout_rows()
+        self.view.yview_moveto(0)
+        self.edited = False
+        self.saved = None
+        name = self.presets[index]["name"]
+        if self.on_disk is None and not any(p["skills"] for p in self.presets):
+            # 한 번도 저장하지 않았다면 파일은 저장 버튼을 누를 때 만든다
+            self.status.set(f"'{name}' 프리셋입니다. 스킬을 넣고 저장을 누르세요.")
+            self.refresh_state()
+            return
+        config = self.disk_config(self.maple_only.get())
+        try:
+            save_config(config)
+            self.on_disk = config
+        except OSError as e:
+            self.status.set(f"프리셋을 기억하지 못했습니다: {e}")
+        if not skills:
+            self.status.set(message or f"'{name}' 프리셋입니다. 스킬을 넣고 저장을 누르세요.")
+            self.refresh_state()
+            return
+        self.prepare(config, message or f"'{name}' 프리셋을 불러왔습니다. 시작을 누르세요.")
+
+    def rename_preset(self):
+        name = self.presets[self.current]["name"]
+        others = {p["name"] for p in self.presets} - {name}
+        dialog = NameDialog(self, "프리셋 이름 변경", name, others)
+        if not dialog.result or dialog.result[0] == name:
+            return
+        self.presets[self.current]["name"] = dialog.result[0]
+        self.show_presets()
+        self.save_options()
+        self.status.set(f"이름을 '{dialog.result[0]}'(으)로 바꿨습니다.")
+
+    def new_preset(self):
+        taken = {p["name"] for p in self.presets}
+        n = len(self.presets) + 1
+        while f"프리셋 {n}" in taken:
+            n += 1
+        dialog = NameDialog(self, "새 프리셋", f"프리셋 {n}", taken, ask_copy=True)
+        if not dialog.result or not self.settle_edits("새 프리셋"):
+            return
+        name, copy = dialog.result
+        skills = list(self.presets[self.current]["skills"]) if copy else []
+        self.presets.append({"name": name, "skills": skills})
+        self.switch_preset(len(self.presets) - 1, f"'{name}' 프리셋을 만들었습니다." + (
+            " 시작을 누르세요." if skills else " 스킬을 넣고 저장을 누르세요."
+        ))
+
+    def delete_preset(self):
+        if len(self.presets) < 2:
+            return
+        name = self.presets[self.current]["name"]
+        if not messagebox.askyesno(
+            "프리셋 삭제",
+            f"'{name}' 프리셋과 그 안의 스킬을 지울까요?\n되돌릴 수 없습니다.",
+            icon="warning", default="no", parent=self.root,
+        ):
+            return
+        del self.presets[self.current]
+        self.switch_preset(
+            max(0, self.current - 1), f"'{name}' 프리셋을 지웠습니다."
+        )
 
     def apply_color(self):
         color = self.options["text_color"]
@@ -1454,10 +1803,17 @@ class App:
         else:
             self.engine.on_key(key)
 
-    def _on_done(self, skill):  # 타이머 스레드
-        if self.options["sound_on"]:
-            self.player.play_skill(skill)
-        self.ui_queue.put(("show", skill["name"]))
+    def _on_done(self, skill, first):  # 타이머 스레드
+        """first: 0초가 된 첫 알림. 아니면 키를 누르기 전까지 되풀이하는 알림."""
+        sound = self.options["sound"]
+        if sound == "repeat" or (first and sound == "on"):
+            # 되풀이할 때는 앞 소리가 끝난 뒤에만 넣어 소리가 쌓이지 않게 한다
+            if first or self.player.idle():
+                self.player.play_skill(skill)
+        self.ui_queue.put(("show", (skill["name"], first)))
+
+    def _on_answered(self, skill):  # 타이머 스레드: 반복 알림 중에 키를 눌렀다
+        self.ui_queue.put(("answered", skill["name"]))
 
     # ----- 저장 / 시작 -----
 
@@ -1500,23 +1856,36 @@ class App:
             row.destroy()
         self.layout_rows()
 
-        config = {
-            "maple_only": self.maple_only.get(), **self.options, "skills": skills,
-        }
+        before = self.presets[self.current]["skills"]
+        self.presets[self.current]["skills"] = skills
+        config = self.disk_config(self.maple_only.get())
         try:
             save_config(config)
         except OSError as e:
+            self.presets[self.current]["skills"] = before
             messagebox.showerror("저장", f"저장하지 못했습니다.\n{e}")
             return
         self.on_disk = config
+        self.edited = False
+        self.prepare(config, "저장했습니다. 시작을 누르세요.")
+
+    def prepare(self, config, message):
+        """음성을 만든 뒤 시작할 수 있게 한다. 이미 있으면 바로."""
+        skills = config["skills"]
+        texts = [s["name"] for s in skills if s["voice"]]
+        if all(os.path.exists(sound_path(t)) for t in texts):
+            self.saved = config
+            self.status.set(message)
+            self.refresh_state()
+            return
         self.busy = True
         self.status.set("음성을 만드는 중...")
         self.refresh_state()
 
         def work():
             try:
-                synthesize([s["name"] for s in skills if s["voice"]])
-                self.ui_queue.put(("saved", config))
+                synthesize(texts)
+                self.ui_queue.put(("saved", (config, message)))
             except Exception as e:
                 self.ui_queue.put(("save_failed", str(e)))
 
@@ -1526,10 +1895,16 @@ class App:
         for row in self.rows:
             row.set_live(live)
         self.layout_rows()
+        px = self.theme.px
         if live:
             self.save_btn.pack_forget()
+            for w in (self.rename_btn, self.new_btn, self.delete_btn):
+                w.pack_forget()
         else:
-            self.save_btn.pack(side="right", fill="y", padx=(0, self.theme.px(8)))
+            self.save_btn.pack(side="right", fill="y", padx=(0, px(8)))
+            self.rename_btn.pack(side="left", fill="y", padx=(px(8), 0))
+            self.delete_btn.pack(side="right", fill="y")
+            self.new_btn.pack(side="right", fill="y", padx=(0, px(4)))
         self.view.yview_moveto(0)
 
     def toggle(self):
@@ -1577,20 +1952,32 @@ class App:
                 if kind == "key":
                     if self.capture:
                         self.end_capture(value)
+                elif kind == "answered":
+                    self.overlay.drop(value)
                 elif kind == "show":
-                    if self.engine.running and self.options["visual_on"]:
-                        if not self.overlay.show(value):
-                            self.status.set(f"{value}: 메이플 창을 찾지 못해 글자를 못 띄웠습니다.")
-                        elif is_exclusive_fullscreen():
-                            self.status.set(
-                                "메이플이 전체 화면이라 글자가 가려집니다. 창 모드로 바꿔 주세요."
-                            )
-                        else:
-                            self.status.set(f"{value}: 글자를 띄웠습니다.")
+                    value, first = value
+                    visual = self.options["visual"]
+                    if not self.engine.running or visual == "off":
+                        continue
+                    if not first:
+                        # 반복 중: 글자가 내려가 있을 때만 (메이플 창이 늦게 뜬 경우 등) 다시 띄운다
+                        if visual == "repeat" and value not in (m[0] for m in self.overlay.messages):
+                            self.overlay.show(value, hold=True)
+                        continue
+                    if not self.overlay.show(value, hold=visual == "repeat"):
+                        self.status.set(f"{value}: 메이플 창을 찾지 못해 글자를 못 띄웠습니다.")
+                    elif is_exclusive_fullscreen():
+                        self.status.set(
+                            "메이플이 전체 화면이라 글자가 가려집니다. 창 모드로 바꿔 주세요."
+                        )
+                    elif visual == "repeat":
+                        self.status.set(f"{value}: 스킬 키를 누를 때까지 글자를 띄워 둡니다.")
+                    else:
+                        self.status.set(f"{value}: 글자를 띄웠습니다.")
                 elif kind == "saved":
                     self.busy = False
-                    self.saved = value
-                    self.status.set("저장했습니다. 시작을 누르세요.")
+                    self.saved, message = value
+                    self.status.set(message)
                     self.refresh_state()
                 elif kind == "checked":
                     result, before, asked = value
@@ -1618,10 +2005,11 @@ class App:
 
         self.overlay.update()
         if self.engine.running:
-            for row, value, total in zip(
-                self.rows, self.engine.remaining(), self.engine.durations()
+            for row, value, total, ringing in zip(
+                self.rows, self.engine.remaining(), self.engine.durations(),
+                self.engine.ringing(),
             ):
-                row.show_left(value, total)
+                row.show_left(value, total, ringing)
 
 
 def relaunch_as_admin():
