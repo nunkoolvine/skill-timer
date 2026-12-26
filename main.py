@@ -22,9 +22,11 @@ from ctypes import wintypes
 from tkinter import font as tkfont
 from tkinter import colorchooser, messagebox, ttk
 
+import arrange
 import theme as look
 import updater
 from effects import CATEGORIES, DEFAULT_EFFECT, NAMES, effect_path
+from live import LiveView
 
 APP_DIR = updater.APP_DIR
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
@@ -149,8 +151,6 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-user32.FindWindowW.restype = wintypes.HWND
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -162,6 +162,7 @@ user32.SetWindowPos.argtypes = [
     wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, ctypes.c_int, wintypes.UINT,
 ]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetWindow.restype = wintypes.HWND
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -339,9 +340,18 @@ def is_exclusive_fullscreen():
 
 
 def maple_hwnd():
-    if is_maple_active():
-        return user32.GetForegroundWindow()
-    return user32.FindWindowW(None, TARGET_WND_TITLE)
+    """메이플 게임 창. 따로 띄운 채팅창도 제목이 같아서, 제목 표시줄이 있고 큰 창을 고른다."""
+    found, hwnd = [], None
+    while True:
+        hwnd = user32.FindWindowExW(None, hwnd, None, TARGET_WND_TITLE)
+        if not hwnd:
+            break
+        if user32.IsWindowVisible(hwnd):
+            r = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            titled = user32.GetWindowLongW(hwnd, -16) & 0xC00000 == 0xC00000
+            found.append((titled, (r.right - r.left) * (r.bottom - r.top), hwnd))
+    return max(found)[2] if found else None
 
 
 def maple_rect():
@@ -389,6 +399,61 @@ try {
 """
 
 
+# 바탕 화면 바로가기에 단축키를 넣는다. Windows 가 이 키를 보고 앱을 켜 준다.
+SHORTCUT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {
+    $job = $env:SKILL_TIMER_JOB | ConvertFrom-Json
+    $folder = $job.folder
+    if (-not $folder) { $folder = [Environment]::GetFolderPath('Desktop') }
+    $path = Join-Path $folder ($job.name + '.lnk')
+    if (-not $job.hotkey -and -not (Test-Path -LiteralPath $path)) { exit 0 }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    $link.TargetPath = $job.target
+    $link.Arguments = $job.arguments
+    $link.WorkingDirectory = $job.cwd
+    $link.IconLocation = $job.icon
+    $link.Hotkey = $job.hotkey
+    $link.Save()
+} catch {
+    [Console]::Out.Write($_.Exception.Message)
+    exit 1
+}
+"""
+
+
+def set_launch_key(letter, folder=""):
+    """Ctrl+Alt+letter 로 앱을 켜는 바로가기를 만든다. None 이면 단축키만 뺀다."""
+    target, arguments, icon = sys.executable, "", sys.executable
+    if not updater.FROZEN:
+        target = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        arguments, icon = f'"{os.path.abspath(__file__)}"', ICON_PATH
+    run_powershell(SHORTCUT_SCRIPT, {
+        "name": "설치기 타이머", "folder": folder, "target": target,
+        "arguments": arguments, "cwd": APP_DIR, "icon": icon + ",0",
+        "hotkey": f"CTRL+ALT+{letter}" if letter else "",
+    }, 30)
+
+
+def run_powershell(script, job, timeout):
+    """실패하면 RuntimeError."""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive",
+             "-EncodedCommand", encoded],
+            env={**os.environ, "SKILL_TIMER_JOB": json.dumps(job)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(str(e)) from e
+    if r.returncode != 0:
+        message = r.stdout.decode("utf-8", "replace").strip()
+        raise RuntimeError(message or f"PowerShell 오류 코드 {r.returncode}")
+
+
 def sound_path(text):
     digest = hashlib.sha1(f"{VOICE_RATE}|{text}".encode("utf-8")).hexdigest()[:16]
     return os.path.join(SOUND_DIR, f"{digest}.wav")
@@ -402,23 +467,11 @@ def synthesize(texts):
     os.makedirs(SOUND_DIR, exist_ok=True)
     # 임시 이름으로 만든 뒤 바꿔서, 중간에 실패한 파일이 완성본으로 남지 않게 한다
     items = [{"text": t, "path": sound_path(t) + ".tmp"} for t in missing]
-    env = dict(os.environ)
-    env["SKILL_TIMER_JOB"] = json.dumps({"rate": VOICE_RATE, "items": items})
-    encoded = base64.b64encode(SYNTH_SCRIPT.encode("utf-16-le")).decode("ascii")
     try:
-        r = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive",
-             "-EncodedCommand", encoded],
-            env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=120, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        if r.returncode != 0:
-            message = r.stdout.decode("utf-8", "replace").strip()
-            raise RuntimeError(message or f"PowerShell 오류 코드 {r.returncode}")
+        run_powershell(SYNTH_SCRIPT, {"rate": VOICE_RATE, "items": items}, 120)
         for item in items:
             os.replace(item["path"], item["path"][: -len(".tmp")])
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except OSError as e:
         raise RuntimeError(str(e)) from e
     finally:
         for item in items:
@@ -757,12 +810,24 @@ def new_skill(name=""):
 FIRST_PRESET = "기본 프리셋"
 PRESET_NAME_MAX = 16
 
+# 창 배치. on: 시작할 때 자동으로 배치할지, maple·timer: 놓을 귀퉁이
+# free: 자동 배치를 안 쓸 때의 감지 중 창 사각형
+# custom: 자동으로 정한 자리(auto)를 손으로 고쳤을 때 {"auto": 사각형, "rect": 고친 사각형}
+DEFAULT_LAYOUT = {"on": False, "maple": "lt", "timer": "lb", "free": None, "custom": None}
+# 감지 중 화면. top: 항상 위에, opacity: 불투명한 정도 (%)
+DEFAULT_DISPLAY = {"top": True, "opacity": 100}
+OPACITY_LEAST = 20  # 이보다 흐리면 창을 찾기 어렵다
+
 # 처음 켰을 때: 카드는 예시 이름으로 채워 두지만, 저장된 스킬은 아직 없다
 DEFAULT_CONFIG = {
     "maple_only": True,
     "sound": "on",
     "visual": "on",
     "text_color": DEFAULT_COLOR,
+    "layout": DEFAULT_LAYOUT,
+    "display": DEFAULT_DISPLAY,
+    "hotkey": None,  # 시작/정지 키
+    "launch_key": None,  # 바로가기에 지정한 Ctrl+Alt+글자
     "presets": [{"name": FIRST_PRESET, "skills": []}],
     "preset": 0,
     "skills": [new_skill(n) for n in ("야누스", "에르다 파운틴", "메일스트롬")],
@@ -795,6 +860,37 @@ def read_mode(data, name):
     return "on" if data.get(f"{name}_on", True) else "off"
 
 
+def read_layout(data):
+    """창 배치 설정. 없거나 잘못된 값은 기본값으로 바꾼다."""
+    layout = dict(DEFAULT_LAYOUT)
+    if not isinstance(data, dict):
+        return layout
+
+    def numbers(value, count):
+        return (isinstance(value, list) and len(value) == count
+                and all(type(n) is int and abs(n) < 100000 for n in value))
+
+    layout["on"] = data.get("on") is True
+    maple, timer = data.get("maple"), data.get("timer")
+    if maple in arrange.CORNERS and timer in arrange.CORNERS and maple != timer:
+        layout["maple"], layout["timer"] = maple, timer
+    if numbers(data.get("free"), 4):
+        layout["free"] = data["free"]
+    custom = data.get("custom")
+    if isinstance(custom, dict) and all(numbers(custom.get(k), 4) for k in ("auto", "rect")):
+        layout["custom"] = {k: custom[k] for k in ("auto", "rect")}
+    return layout
+
+
+def read_display(data):
+    display = dict(DEFAULT_DISPLAY)
+    if isinstance(data, dict):
+        display["top"] = data.get("top") is not False
+        if type(data.get("opacity")) is int:
+            display["opacity"] = max(OPACITY_LEAST, min(100, data["opacity"]))
+    return display
+
+
 def load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -818,6 +914,11 @@ def load_config():
             "sound": read_mode(data, "sound"),
             "visual": read_mode(data, "visual"),
             "text_color": color if re.fullmatch("#[0-9a-f]{6}", color) else DEFAULT_COLOR,
+            "layout": read_layout(data.get("layout")),
+            "display": read_display(data.get("display")),
+            "hotkey": data["hotkey"] if type(data.get("hotkey")) is int else None,
+            "launch_key": data["launch_key"] if re.fullmatch(
+                "[A-Z]", str(data.get("launch_key"))) else None,
             "presets": presets,
             "preset": current,
             "skills": presets[current]["skills"],
@@ -841,15 +942,17 @@ def save_config(config):
 # =========================================================
 
 
-CARD_COLUMNS = 2  # 카드를 한 줄에 몇 장 놓을지
+CARD_COLUMNS = 2  # 처음 창 크기에서 카드를 한 줄에 몇 장 놓을지. 창을 넓히면 늘어난다
 CARD_WIDTH = 424
+LIVE_SIZE = (900, 300)  # 자동 배치를 안 쓸 때 감지 중 창의 첫 크기
+# 메이플은 창 모드 해상도가 모니터와 같으면 테두리 없이 화면을 꽉 채운다
+FULLSCREEN_HELP = "전체 화면에서는 가려집니다. 메이플을 창 모드 + 모니터와 같은 해상도로 바꿔 주세요."
+OVER_SIZE = (420, 300)  # 전체 화면 게임 위에 띄울 때의 첫 크기
+LIVE_LEAST = (260, 96)  # 감지 중 창을 줄일 수 있는 한계
 
 
 class Row:
-    """스킬 카드 한 장.
-
-    설정할 때는 모든 칸을 보여주고, 감지 중에는 접어서 이름과 남은 시간만 크게 보여준다.
-    """
+    """스킬 카드 한 장. 설정할 때만 보이고, 감지 중에는 LiveView 가 대신한다."""
 
     def __init__(self, app, skill):
         self.app = app
@@ -862,15 +965,15 @@ class Row:
         card = self.card = ttk.Frame(
             app.table, style="Card.TFrame", padding=(px(16), px(14), px(16), px(14))
         )
-        card.columnconfigure(0, weight=1, minsize=px(CARD_WIDTH - 32))
+        card.columnconfigure(0, weight=1)
 
-        top = self.top = tk.Frame(card, bg=look.CARD)
+        top = tk.Frame(card, bg=look.CARD)
         top.grid(row=0, column=0, sticky="ew")
         top.columnconfigure(0, minsize=px(100))
         top.columnconfigure(1, weight=1)
         self.key_btn = ttk.Button(
             top, text=key_name(self.key), width=1, style="Key.TButton",
-            command=lambda: app.capture_key(self),
+            command=lambda: app.capture_key(self.set_key),
         )
         self.key_btn.grid(row=0, column=0, sticky="ew")
         self.name_entry = ttk.Entry(
@@ -879,14 +982,8 @@ class Row:
         self.name_entry.grid(row=0, column=1, sticky="ew", padx=(px(10), 0))
         self.hint = ttk.Label(top, text="스킬 이름 (읽어줄 말)", style="Hint.TLabel")
         self.hint.bind("<Button-1>", lambda e: self.name_entry.focus_set())
-        # 감지 중에만 보이는 것: 작은 미리보기, 남은 시간
-        self.live_play_btn = ttk.Button(
-            top, text="미리보기", width=8, style="Ghost.TButton",
-            command=lambda: app.preview(self),
-        )
-        self.left = ttk.Label(top, text="", width=5, anchor="e", style="Idle.Time.TLabel")
 
-        middle = self.middle = tk.Frame(card, bg=look.CARD)
+        middle = tk.Frame(card, bg=look.CARD)
         middle.grid(row=1, column=0, sticky="ew", pady=px(12))
         self.sec_entry = ttk.Entry(
             middle, textvariable=self.seconds, width=6, justify="center",
@@ -909,7 +1006,7 @@ class Row:
         )
         self.voice_chk.pack(side="right", padx=(0, px(18)))
 
-        low = self.low = tk.Frame(card, bg=look.CARD)
+        low = tk.Frame(card, bg=look.CARD)
         low.grid(row=2, column=0, sticky="ew")
         low.columnconfigure(0, weight=1)
         self.effect = skill["effect"]
@@ -929,17 +1026,18 @@ class Row:
         )
         self.del_btn.grid(row=0, column=2)
 
-        # 남은 시간 막대
-        self.bar = tk.Canvas(
-            card, height=px(4), bg=look.FIELD, highlightthickness=0, bd=0
-        )
-        self.bar.grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
-        self.fill = self.bar.create_rectangle(0, 0, 0, 0, width=0, fill=look.ACCENT)
         self.name.trace_add("write", lambda *_: (self.show_hint(), app.mark_dirty()))
         self.seconds.trace_add("write", lambda *_: app.mark_dirty())
         self.show_hint()
         self.show_effect()
-        self.set_live(False)
+
+    def set_key(self, key):
+        if key == self.app.hotkey:
+            self.app.status.set(f"{key_name(key)}은(는) 시작/정지 단축키로 쓰고 있습니다.")
+            return
+        self.key = key
+        self.key_btn.configure(text=key_name(key))
+        self.app.mark_dirty()
 
     def show_effect(self):
         self.effect_btn.configure(
@@ -950,29 +1048,6 @@ class Row:
     def effect_changed(self):
         self.show_effect()
         self.app.mark_dirty()
-
-    def set_live(self, live):
-        """감지 중이면 접고, 아니면 편다."""
-        # 숫자가 생기거나 바뀌어도 카드 크기가 흔들리지 않게 자리를 잡아 둔다
-        px = self.theme.px
-        self.top.columnconfigure(3, minsize=px(92) if live else 0)
-        self.top.rowconfigure(0, minsize=px(42) if live else 0)
-        if live:
-            self.middle.grid_remove()
-            self.low.grid_remove()
-            self.bar.grid()
-            self.live_play_btn.grid(row=0, column=2, padx=px(4))
-            self.left.grid(row=0, column=3, sticky="e")
-            self.show_left(None, 1)
-        else:
-            self.live_play_btn.grid_remove()
-            self.left.grid_remove()
-            self.left.configure(text="")
-            self._shown = None
-            self.middle.grid()
-            self.low.grid()
-            self.bar.coords(self.fill, 0, 0, 0, 0)
-            self.bar.grid_remove()
 
     def show_hint(self):
         """이름이 비어 있을 때만 안내 글자를 보여준다."""
@@ -985,32 +1060,6 @@ class Row:
 
     def place(self, index):
         self.app.put_card(self.card, index)
-
-    def show_left(self, value, total, ringing=False):
-        """남은 초를 숫자와 막대로 표시. value 가 None 이면 키를 기다리는 중.
-
-        ringing: 반복 알림 중. 키를 누를 때까지 '알림'과 막대가 깜빡인다.
-        """
-        if ringing:
-            blink = int(time.monotonic() * 2) % 2 == 0
-            text, kind, part = "알림", "Urgent" if blink else "Blink", 1 if blink else 0
-        elif value is None:
-            text, kind, part = "대기", "Idle", 0
-        else:
-            text = f"{math.ceil(value * 10) / 10:.1f}"
-            kind = "Urgent" if value <= 5 else "Run"
-            part = min(1, value / total)
-        shown = (text, kind)
-        if getattr(self, "_shown", None) == shown:
-            return
-        self._shown = shown
-        self.left.configure(text=text, style=f"{kind}.Time.TLabel")
-        self.bar.itemconfigure(
-            self.fill, fill=look.URGENT if kind == "Urgent" else look.ACCENT
-        )
-        self.bar.coords(
-            self.fill, 0, 0, round(self.bar.winfo_width() * part), self.theme.px(4)
-        )
 
     def destroy(self):
         self.card.destroy()
@@ -1212,6 +1261,166 @@ class NameDialog:
         self.win.destroy()
 
 
+class LayoutDialog:
+    """창 배치, 감지 중 화면, 단축키를 정하는 창. 고르면 바로 적용되고 기억된다."""
+
+    PREVIEW = 300  # 미리보기 그림 너비
+
+    def __init__(self, app):
+        self.app = app
+        win = self.win = tk.Toplevel(app.root)
+        win.title("창·단축키")
+        win.transient(app.root)
+        win.resizable(False, False)
+        win.configure(bg=look.BG)
+        px = app.theme.px
+        sides = ttk.Frame(win)
+        sides.pack(padx=px(24), pady=(px(20), 0))
+        left, right = ttk.Frame(sides), ttk.Frame(sides)
+        left.pack(side="left", anchor="n")
+        right.pack(side="left", anchor="n", padx=(px(36), 0))
+        self.build_layout(left, px)
+        self.build_display(right, px)
+        self.build_hotkeys(right, px)
+        ttk.Button(
+            win, text="닫기", command=win.destroy, style="Tool.TButton", width=8
+        ).pack(anchor="e", padx=px(24), pady=(px(12), px(20)))
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.refresh()
+        app.theme.dark_title_bar(win)
+        # 감지 중에는 타이머 창이 귀퉁이에 있어, 화면 가운데에 띄워야 잘리지 않는다
+        x, y, w, h = arrange.work_area(app.hwnd())
+        win.geometry(f"+{x + (w - win.winfo_reqwidth()) // 2}"
+                     f"+{y + (h - win.winfo_reqheight()) // 2}")
+        win.focus_set()
+
+    def build_layout(self, side, px):
+        app = self.app
+        ttk.Label(side, text="창 배치", style="Big.TLabel").pack(anchor="w")
+        ttk.Label(
+            side, text="메이플은 자리만 옮기고, 타이머는 남는 공간에 맞춥니다.",
+            style="Status.TLabel",
+        ).pack(anchor="w", pady=(px(4), px(14)))
+        self.preview = tk.Canvas(side, bg=look.FIELD, highlightthickness=0, bd=0)
+        self.preview.pack()
+        pickers = ttk.Frame(side)
+        pickers.pack(fill="x", pady=px(16))
+        self.buttons = {}
+        for column, (who, title) in enumerate((("maple", "메이플 창"), ("timer", "타이머 창"))):
+            box = ttk.Frame(pickers)
+            box.grid(row=0, column=column, sticky="ew", padx=(px(20) if column else 0, 0))
+            pickers.columnconfigure(column, weight=1, uniform="picker")
+            box.columnconfigure((0, 1), weight=1)
+            ttk.Label(box, text=title).grid(
+                row=0, column=0, columnspan=2, sticky="w", pady=(0, px(6)))
+            for i, (corner, label) in enumerate(arrange.CORNERS.items()):
+                button = ttk.Button(
+                    box, text=label, width=6,
+                    command=lambda w=who, c=corner: app.pick_corner(w, c),
+                )
+                button.grid(row=1 + i // 2, column=i % 2, sticky="ew",
+                            padx=(px(6) if i % 2 else 0, 0), pady=(0, px(6)))
+                self.buttons[who, corner] = button
+        self.auto = tk.BooleanVar()
+        ttk.Checkbutton(
+            side, text="  시작 버튼을 누르면 자동으로 배치", variable=self.auto,
+            command=lambda: app.set_auto_layout(self.auto.get()),
+        ).pack(anchor="w")
+        self.reset_btn = ttk.Button(
+            side, text="타이머 자리·크기 자동으로", command=app.reset_layout,
+            style="Tool.TButton",
+        )
+        self.reset_btn.pack(anchor="w", pady=(px(14), 0))
+
+    def build_display(self, side, px):
+        app = self.app
+        ttk.Label(side, text="감지 중 화면", style="Big.TLabel").pack(anchor="w")
+        ttk.Label(
+            side, text="창은 아무 데나 잡고 끌어 옮기세요. 게임을 꽉 찬 화면으로 하려면 "
+                       "메이플을 창 모드 + 모니터와 같은 해상도로 두세요.",
+            style="Status.TLabel", wraplength=px(300),
+        ).pack(anchor="w", pady=(px(4), px(14)))
+        self.top = tk.BooleanVar()
+        ttk.Checkbutton(
+            side, text="  항상 위에 표시", variable=self.top,
+            command=lambda: app.set_display(top=self.top.get()),
+        ).pack(anchor="w")
+        self.clear_label = ttk.Label(side)
+        self.clear_label.pack(anchor="w", pady=(px(14), px(6)))
+        self.clear = ttk.Scale(
+            side, from_=0, to=100 - OPACITY_LEAST, length=px(300), command=self.slide)
+        self.clear.pack(anchor="w")
+
+    def slide(self, value):
+        opacity = 100 - round(float(value))
+        self.clear_label.configure(text=f"투명도 {100 - opacity}%")
+        if opacity != self.app.display["opacity"]:
+            self.app.set_display(opacity=opacity)
+
+    NO_KEY = "사용 안 함"
+
+    def build_hotkeys(self, side, px):
+        app = self.app
+        ttk.Label(side, text="단축키", style="Big.TLabel").pack(anchor="w", pady=(px(28), px(10)))
+        grid = ttk.Frame(side)
+        grid.pack(fill="x")
+        ttk.Label(grid, text="시작 / 정지").grid(row=0, column=0, sticky="w")
+        self.key_btn = ttk.Button(
+            grid, width=12, style="Tool.TButton",
+            command=lambda: app.capture_key(app.set_hotkey))
+        self.key_btn.grid(row=0, column=1, padx=(px(14), px(6)), sticky="ew")
+        self.no_key_btn = ttk.Button(
+            grid, text="해제", width=5, style="Quiet.TButton",
+            command=lambda: app.set_hotkey(None))
+        self.no_key_btn.grid(row=0, column=2)
+        ttk.Label(grid, text="프로그램 실행").grid(row=1, column=0, sticky="w")
+        self.launch = ttk.Combobox(
+            grid, state="readonly", width=12, style="Preset.TCombobox",
+            values=[self.NO_KEY, *(f"Ctrl+Alt+{chr(c)}" for c in range(65, 91))])
+        self.launch.grid(row=1, column=1, padx=(px(14), px(6)), pady=(px(8), 0), sticky="ew")
+        self.launch.bind("<<ComboboxSelected>>", self.launch_picked)
+        self.launch.bind("<MouseWheel>", lambda e: "break")
+        ttk.Label(
+            side, text="프로그램 실행 단축키를 고르면 바탕 화면에 바로가기가 생깁니다.",
+            style="Status.TLabel", wraplength=px(300),
+        ).pack(anchor="w", pady=(px(10), 0))
+
+    def launch_picked(self, _event):
+        chosen = self.launch.get()
+        self.launch.selection_clear()
+        self.app.set_launch_key(None if chosen == self.NO_KEY else chosen[-1])
+
+    def refresh(self):
+        layout = self.app.layout
+        for (who, corner), button in self.buttons.items():
+            button.configure(style="On.TButton" if layout[who] == corner else "Off.TButton")
+        self.auto.set(layout["on"])
+        self.top.set(self.app.display["top"])
+        clear = 100 - self.app.display["opacity"]
+        self.clear_label.configure(text=f"투명도 {clear}%")
+        if round(self.clear.get()) != clear:
+            self.clear.set(clear)
+        hotkey, letter = self.app.hotkey, self.app.launch_key
+        self.key_btn.configure(text=key_name(hotkey))
+        self.no_key_btn.configure(state="disabled" if hotkey is None else "normal")
+        self.launch.set(f"Ctrl+Alt+{letter}" if letter else self.NO_KEY)
+        self.reset_btn.configure(state="normal" if layout["custom"] else "disabled")
+        # 화면을 줄여 그린 그림
+        c, px = self.preview, self.app.theme.px
+        c.delete("all")
+        area, game, timer = self.app.layout_plan()
+        ratio = px(self.PREVIEW) / area[2]
+        c.configure(width=px(self.PREVIEW), height=round(area[3] * ratio))
+        for (x, y, w, h), text, fill, ink in (
+            (game, "메이플", look.RAISED, look.TEXT), (timer, "타이머", look.ACCENT, look.ON_ACCENT),
+        ):
+            x, y = (x - area[0]) * ratio, (y - area[1]) * ratio
+            w, h = w * ratio, h * ratio
+            c.create_rectangle(x + 2, y + 2, x + w - 2, y + h - 2, width=0, fill=fill)
+            c.create_text(x + w / 2, y + h / 2, text=text, fill=ink,
+                          font=self.app.theme.font(9, "bold"))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1223,6 +1432,9 @@ class App:
         self.capture = None  # (행, 안내 창)
         self.ui_queue = queue.Queue()  # 다른 스레드 → UI
 
+        self.hotkey = None  # 시작/정지 키
+        self.hotkey_at = 0  # 이 시각까지는 시작/정지 키를 무시한다
+
         self.player = Player()
         self.engine = Engine(
             self._on_done, self._on_answered,
@@ -1231,15 +1443,15 @@ class App:
         self.listener = KeyListener(self._on_key)
         self.poller = KeyPoller(
             self._on_key,
-            lambda: KeyPoller.ALL_KEYS if self.capture else self.engine.keys(),
+            lambda: KeyPoller.ALL_KEYS if self.capture
+            else {*self.engine.keys(), *([self.hotkey] if self.hotkey else [])},
         )
 
         root.title("설치기 타이머")
-        root.resizable(False, False)
         theme = self.theme = look.Theme(root)
         px = theme.px
-        body = ttk.Frame(root, padding=(px(20), px(18), px(20), px(20)))
-        body.pack()
+        body = self.body = ttk.Frame(root, padding=(px(20), px(18), px(20), px(20)))
+        body.pack(fill="both", expand=True)
 
         # 위: 지금 상태 + 알림 도구
         head = ttk.Frame(body)
@@ -1254,6 +1466,10 @@ class App:
             command=self.pick_color, style="Tool.TButton",
         )
         self.color_btn.pack(side="right", padx=(px(8), 0))
+        self.layout_btn = ttk.Button(
+            head, text="창·단축키", width=8, command=self.show_layout, style="Tool.TButton"
+        )
+        self.layout_btn.pack(side="right", padx=(px(8), 0))
         self.visual_btn = ttk.Button(
             head, width=13, command=lambda: self.toggle_option("visual")
         )
@@ -1266,7 +1482,7 @@ class App:
         self.state_label.pack(anchor="w")
         self.status = tk.StringVar()
         ttk.Label(
-            head, textvariable=self.status, style="Status.TLabel", wraplength=px(440)
+            head, textvariable=self.status, style="Status.TLabel", wraplength=px(355)
         ).pack(anchor="w")
 
         # 프리셋: 고르기 · 이름 변경 | 새로 만들기 · 삭제
@@ -1296,26 +1512,28 @@ class App:
         self.new_btn.pack(side="right", fill="y", padx=(0, px(4)))
 
         # 가운데: 스킬 카드. 화면보다 길어지면 스크롤
-        area = ttk.Frame(body)
-        area.pack(fill="x")
+        area = self.area = ttk.Frame(body)
+        area.pack(fill="both", expand=True)
         self.view = tk.Canvas(area, bg=look.BG, highlightthickness=0, bd=0)
-        self.view.pack(side="left")
+        self.view.pack(side="left", fill="both", expand=True)
         self.view_bar = ttk.Scrollbar(area, command=self.view.yview)
         self.view.configure(yscrollcommand=self.view_bar.set, yscrollincrement=px(20))
         self.table = ttk.Frame(self.view)
-        for col in range(CARD_COLUMNS):
-            self.table.columnconfigure(col, uniform="card", minsize=px(CARD_WIDTH))
+        self.columns = CARD_COLUMNS
         self.add_btn = ttk.Button(
             self.table, text="+ 스킬 추가", command=self.add_blank_row,
             style="Add.TButton",
         )
-        self.view.create_window(0, 0, window=self.table, anchor="nw")
+        self.table_item = self.view.create_window(0, 0, window=self.table, anchor="nw")
         self.table.bind("<Configure>", lambda e: self.fit_list())
+        self.view.bind("<Configure>", lambda e: self.fit_list())
+        area.bind("<Configure>", lambda e: self.fit_columns(e.width))
         root.bind("<MouseWheel>", self.scroll_list)
 
         # 아래: 감지 조건 + 저장·시작
         actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(px(8), 0))
+        # 창이 낮아지면 버튼이 아니라 카드 목록이 줄어들게 먼저 자리를 준다
+        actions.pack(side="bottom", fill="x", pady=(px(8), 0), before=area)
         self.start_btn = ttk.Button(
             actions, text="시작", command=self.toggle, style="Start.TButton", width=24
         )
@@ -1334,10 +1552,19 @@ class App:
         self.update_btn.pack(side="left", padx=(px(20), 0))
         self.set_update("unknown")
         theme.dark_title_bar(root)
+        self.live = LiveView(self, root, self.status)
+        self.layout_win = None
+        self.placed = None  # 자동으로 놓은 (기준 사각형, 실제로 놓인 사각형)
+        self.game_size = None  # 배치할 때의 메이플 창 크기
+        self.next_watch = 0
 
         config, from_file = load_config()
         self.maple_only.set(config["maple_only"])
         self.options = {k: config[k] for k in ("sound", "visual", "text_color")}
+        self.layout = dict(config["layout"])
+        self.display = dict(config["display"])
+        self.hotkey = config["hotkey"]
+        self.launch_key = config["launch_key"]
         self.presets = [dict(p) for p in config["presets"]]  # 저장된 내용 기준
         self.current = config["preset"]
         if from_file:
@@ -1348,6 +1575,15 @@ class App:
         for s in config["skills"]:
             self.rows.append(Row(self, s))
         self.layout_rows()
+        # 카드 목록을 뺀 나머지의 크기로 정한다. 스크롤 막대가 보이는지에 따라 달라지지 않게
+        root.update_idletasks()
+        self.edit_least = (
+            body.winfo_reqwidth() - area.winfo_reqwidth() + self.view.winfo_reqwidth(),
+            body.winfo_reqheight() - area.winfo_reqheight() + px(150),
+        )
+        self.limit_size()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Configure>", self.window_changed)
         self.edited = not from_file  # 처음 켰을 때의 예시 카드는 아직 저장 전
         if from_file and config["skills"] and all(
             os.path.exists(sound_path(s["name"])) for s in config["skills"] if s["voice"]
@@ -1454,31 +1690,40 @@ class App:
     def layout_rows(self):
         for i, row in enumerate(self.rows):
             row.place(i)
-        if self.engine.running:
-            self.add_btn.grid_remove()
-        else:
-            self.put_card(self.add_btn, len(self.rows))
-        lines = max(self.table.grid_size()[1], len(self.rows) // CARD_COLUMNS + 1)
-        for line in range(lines):
-            used = line <= len(self.rows) // CARD_COLUMNS and not self.engine.running
-            self.table.rowconfigure(line, minsize=self.theme.px(76) if used else 0)
+        self.put_card(self.add_btn, len(self.rows))
+        used = len(self.rows) // self.columns + 1
+        for line in range(max(self.table.grid_size()[1], used)):
+            self.table.rowconfigure(line, minsize=self.theme.px(76) if line < used else 0)
+        for col in range(max(self.table.grid_size()[0], self.columns)):
+            shown = col < self.columns
+            self.table.columnconfigure(
+                col, weight=1 if shown else 0, uniform="card" if shown else "")
 
     def put_card(self, widget, index):
         gap = self.theme.px(12)
-        line, col = divmod(index, CARD_COLUMNS)
+        line, col = divmod(index, self.columns)
         widget.grid(
             row=line, column=col, sticky="nswe", pady=(0, gap),
-            padx=(0, gap // 2) if col == 0 else (gap // 2, 0),
+            padx=(gap * col // self.columns, gap - gap * (col + 1) // self.columns),
         )
 
+    def fit_columns(self, width):
+        """창 너비에 맞는 카드 열 수. 스크롤 막대가 생겨도 열 수가 바뀌지 않게 바깥 너비로 센다."""
+        columns = max(1, (width + self.theme.px(8)) // self.theme.px(CARD_WIDTH))
+        if columns != self.columns:
+            self.columns = columns
+            self.layout_rows()
+
     def fit_list(self):
-        width, height = self.table.winfo_reqwidth(), self.table.winfo_reqheight()
-        room = max(self.theme.px(160), self.root.winfo_screenheight() - self.theme.px(320))
-        self.view.configure(
-            width=width, height=min(height, room), scrollregion=(0, 0, width, height)
-        )
-        if height > room:
-            self.view_bar.pack(side="right", fill="y", padx=(self.theme.px(6), 0))
+        px, height = self.theme.px, self.table.winfo_reqheight()
+        room = max(px(160), self.root.winfo_screenheight() - px(320))
+        # 손으로 창 크기를 바꾸기 전까지는 이 크기에 맞춰 창이 저절로 커진다
+        self.view.configure(width=px(CARD_WIDTH) * CARD_COLUMNS, height=min(height, room))
+        width, shown = self.view.winfo_width(), self.view.winfo_height()
+        self.view.itemconfigure(self.table_item, width=width)
+        self.view.configure(scrollregion=(0, 0, width, max(height, shown)))
+        if height > shown > 1:
+            self.view_bar.pack(side="right", fill="y", padx=(px(6), 0), before=self.view)
         else:
             self.view_bar.pack_forget()
 
@@ -1520,9 +1765,7 @@ class App:
         self.delete_btn.configure(
             state="normal" if edit == "normal" and len(self.presets) > 1 else "disabled"
         )
-        can_start = running or (
-            self.saved is not None and not self.busy
-        )
+        can_start = self.saved is not None and not self.busy
         if running:
             state = "감지 중"
         elif self.busy:
@@ -1535,13 +1778,11 @@ class App:
         self.state_label.configure(
             text=state, foreground=look.ACCENT if running else look.TEXT
         )
-        self.start_btn.configure(
-            text="정지" if running else "시작",
-            state="normal" if can_start else "disabled",
-            style="Stop.TButton" if running else "Start.TButton",
-        )
+        self.start_btn.configure(state="normal" if can_start else "disabled")
         for button, label, name in (
             (self.sound_btn, "소리", "sound"), (self.visual_btn, "시각효과", "visual"),
+            (self.live.sound_btn, "소리", "sound"),
+            (self.live.visual_btn, "시각효과", "visual"),
         ):
             mode = self.options[name]
             button.configure(
@@ -1590,6 +1831,8 @@ class App:
             # 예전 버전은 켜짐/꺼짐만 안다
             "sound_on": self.options["sound"] != "off",
             "visual_on": self.options["visual"] != "off",
+            "layout": dict(self.layout), "display": dict(self.display),
+            "hotkey": self.hotkey, "launch_key": self.launch_key,
             "presets": presets, "preset": self.current,
             # 예전 버전으로 되돌려도 지금 프리셋은 쓸 수 있게 남겨 둔다
             "skills": presets[self.current]["skills"],
@@ -1723,6 +1966,8 @@ class App:
         # 메이플이 떠 있으면 바뀐 색을 바로 보여준다
         self.overlay.show("글자 색")
 
+    key_name = staticmethod(key_name)  # LiveView 가 쓴다
+
     def show_guide(self):
         if self.guide and self.guide.win.winfo_exists():
             self.guide.win.deiconify()
@@ -1739,7 +1984,8 @@ class App:
 
     # ----- 키 지정 -----
 
-    def capture_key(self, row):
+    def capture_key(self, apply):
+        """누른 키를 받아 apply(키)를 부른다."""
         if self.capture:
             return
         win = tk.Toplevel(self.root)
@@ -1758,7 +2004,7 @@ class App:
         win.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 60}")
         win.bind("<Key>", lambda e: self.capture_from_window(win, e))
         win.protocol("WM_DELETE_WINDOW", self.end_capture)
-        self.capture = (row, win)
+        self.capture = (apply, win)
         win.grab_set()
         win.focus_force()
 
@@ -1788,20 +2034,66 @@ class App:
         self.root.after(300, fallback)
         return "break"
 
+    def set_hotkey(self, key):
+        """시작/정지 키를 바꾼다. None 이면 쓰지 않는다."""
+        used = {s["key"] for p in self.presets for s in p["skills"]}
+        if key is not None and key in used | {row.key for row in self.rows}:
+            messagebox.showwarning(
+                "단축키", f"{key_name(key)}은(는) 스킬 키로 쓰고 있습니다. 다른 키를 골라 주세요.",
+                parent=self.layout_win.win)
+            return
+        self.hotkey = key
+        self.save_options()
+        self.refresh_dialog()
+
+    def press_hotkey(self):
+        """시작/정지 키를 눌렀다. 다른 프로그램에서 글을 쓰다 눌린 것은 무시한다."""
+        in_game = is_maple_active()
+        if self.root.grab_current() or not (
+                in_game or not self.maple_only.get()
+                or user32.GetForegroundWindow() == self.hwnd()):
+            return
+        if not self.engine.running and (self.saved is None or self.busy):
+            self.status.set("저장한 뒤에 시작할 수 있습니다.")
+            return
+        self.toggle()
+        if in_game and not self.engine.running:
+            # 커진 설정 화면이 게임을 가리지 않게 게임 뒤로 보낸다 (NOSIZE|NOMOVE|NOACTIVATE)
+            user32.SetWindowPos(self.hwnd(), maple_hwnd(), 0, 0, 0, 0, 0x13)
+
+    def set_launch_key(self, letter):
+        """앱을 켜는 단축키. 바탕 화면 바로가기를 만드는 동안 창이 멈추지 않게 따로 돌린다."""
+        self.status.set("바로가기를 만드는 중..." if letter else "단축키를 빼는 중...")
+
+        def work():
+            try:
+                set_launch_key(letter)
+                self.ui_queue.put(("launch_key", (letter, None)))
+            except Exception as e:
+                self.ui_queue.put(("launch_key", (letter, str(e))))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def end_capture(self, key=None):
-        row, win = self.capture
+        apply, win = self.capture
+        self.hotkey_at = time.monotonic() + 0.5  # 지정하려고 누른 키로 바로 시작되지 않게
         self.capture = None
         win.destroy()
         if key is not None:
-            row.key = key
-            row.key_btn.configure(text=key_name(key))
-            self.mark_dirty()
+            apply(key)
 
     def _on_key(self, key):  # 키 감지 스레드
         if self.capture:
             self.ui_queue.put(("key", key))
-        else:
-            self.engine.on_key(key)
+            return
+        if key == self.hotkey:
+            # 감지 경로가 둘이라 같은 누름이 두 번 온다. 두 번 바뀌지 않게 잠깐 막는다
+            now = time.monotonic()
+            if now >= self.hotkey_at:
+                self.hotkey_at = now + 0.3
+                self.ui_queue.put(("hotkey", None))
+            return
+        self.engine.on_key(key)
 
     def _on_done(self, skill, first):  # 타이머 스레드
         """first: 0초가 된 첫 알림. 아니면 키를 누르기 전까지 되풀이하는 알림."""
@@ -1891,45 +2183,307 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def set_live(self, live):
-        for row in self.rows:
-            row.set_live(live)
-        self.layout_rows()
-        px = self.theme.px
-        if live:
-            self.save_btn.pack_forget()
-            for w in (self.rename_btn, self.new_btn, self.delete_btn):
-                w.pack_forget()
-        else:
-            self.save_btn.pack(side="right", fill="y", padx=(0, px(8)))
-            self.rename_btn.pack(side="left", fill="y", padx=(px(8), 0))
-            self.delete_btn.pack(side="right", fill="y")
-            self.new_btn.pack(side="right", fill="y", padx=(0, px(4)))
-        self.view.yview_moveto(0)
-
     def toggle(self):
         if self.engine.running:
+            self.remember_size()
             self.engine.stop_timers()
             self.player.clear()
             self.overlay.clear()
-            self.set_live(False)
+            self.placed = None
+            self.live.hide()
+            self.apply_display()
+            self.body.pack(fill="both", expand=True)
             self.status.set("정지했습니다.")
+            self.show_edit_window()
         else:
-            self.engine.start_timers(self.saved["skills"], self.saved["maple_only"])
-            self.root.focus_set()
-            self.set_live(True)
-            self.status.set("스킬 키를 누르면 타이머가 시작됩니다.")
+            skills = self.saved["skills"]
+            # 손으로 바꾼 크기인지 아닌지까지 되돌리려고, 저절로 정해진 크기면 비워 둔다
+            root = self.root
+            root.update_idletasks()
+            natural = (root.winfo_reqwidth(), root.winfo_reqheight())
+            size = (root.winfo_width(), root.winfo_height())
+            self.edit_zoomed = root.state() == "zoomed"
+            if not self.edit_zoomed:
+                self.edit_size = "" if size == natural else f"{size[0]}x{size[1]}"
+            self.engine.start_timers(skills, self.saved["maple_only"])
+            root.focus_set()
+            self.body.pack_forget()
+            self.live.show(skills, self.presets[self.current]["name"])
+            self.status.set("스킬 키를 누르면 시작됩니다. 정지는 버튼을 꾹 누르세요.")
+            self.apply_display()
+            self.arrange_windows()
         self.refresh_state()
 
+    # ----- 창 크기와 배치 -----
+
+    edit_size = ""  # 설정 화면의 창 크기. 비어 있으면 내용에 맞춘다
+    edit_zoomed = False
+
+    def hwnd(self):
+        return user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
+
+    def window_rect(self):
+        return arrange.visible_rect(self.hwnd())
+
+    def move_window(self, x, y):
+        arrange.place(self.hwnd(), (x, y, 0, 0))
+
+    def apply_display(self):
+        """항상 위, 투명도, 창 버튼 숨기기. 감지 중에만 적용하고 설정 화면은 보통 창으로 둔다."""
+        live = self.engine.running
+        top = live and self.display["top"]
+        self.root.attributes(
+            "-topmost", top, "-alpha", self.display["opacity"] / 100 if live else 1.0)
+        # 위에 떠 있는 창을 눌러도 게임이 활성 상태를 잃지 않게 한다
+        # NOACTIVATE. 그러면 작업 표시줄에서 빠지므로 APPWINDOW 도 함께 준다
+        hwnd, bits = self.hwnd(), 0x08000000 | 0x40000
+        style = user32.GetWindowLongW(hwnd, -20)
+        user32.SetWindowLongW(hwnd, -20, style | bits if top else style & ~bits)
+        # 게임 중에 잘못 누르지 않게 최소화·최대화·닫기 버튼을 뺀다 (SYSMENU|MINIMIZEBOX|MAXIMIZEBOX)
+        buttons = 0x80000 | 0x20000 | 0x10000
+        style = user32.GetWindowLongW(hwnd, -16)
+        user32.SetWindowLongW(hwnd, -16, style & ~buttons if live else style | buttons)
+        # 바뀐 테두리를 바로 그린다 (NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x37)
+
+    def set_display(self, **changes):
+        self.display.update(changes)
+        self.apply_display()
+        self.save_soon()
+
+    def save_soon(self):
+        """끄는 동안 계속 쓰지 않고, 손을 멈추면 바로 저장한다."""
+        if self.save_timer:
+            self.root.after_cancel(self.save_timer)
+        self.save_timer = self.root.after(300, self.save_now)
+
+    save_timer = None
+
+    def save_now(self):
+        self.save_timer = None
+        self.remember_size()
+        self.save_options()
+
+    def window_changed(self, event):
+        if event.widget is self.root and self.placed and self.window_rect() != self.placed[1]:
+            self.save_soon()
+
+    def limit_size(self):
+        """화면마다 줄일 수 있는 한계가 다르다. 설정 화면은 버튼이 잘리지 않는 크기까지."""
+        px, root = self.theme.px, self.root
+        if self.engine.running:
+            root.minsize(px(LIVE_LEAST[0]), px(LIVE_LEAST[1]))
+        else:
+            root.minsize(*self.edit_least)
+
+    def show_edit_window(self):
+        """설정 화면 크기로 되돌린다. 자동 배치를 쓰면 고른 귀퉁이에 붙인 채로 커진다."""
+        root = self.root
+        if user32.IsIconic(self.hwnd()):
+            user32.ShowWindow(self.hwnd(), 4)  # 최소화된 채로는 크기를 되돌릴 수 없다
+        elif root.state() == "zoomed":
+            root.state("normal")
+        self.limit_size()
+        root.geometry(self.edit_size)
+        root.update_idletasks()
+        hwnd = self.hwnd()
+        rect, area = arrange.visible_rect(hwnd), arrange.work_area(hwnd)
+        if self.layout["on"]:
+            rect = arrange.corner_rect(self.layout["timer"], rect[2:], area)
+        else:  # 귀퉁이에 있던 작은 창이 커지면서 화면 밖으로 나가지 않게
+            rect = (max(area[0], min(rect[0], area[0] + area[2] - rect[2])),
+                    max(area[1], min(rect[1], area[1] + area[3] - rect[3])), *rect[2:])
+        arrange.place(hwnd, rect)
+        if self.edit_zoomed:
+            root.state("zoomed")
+
+    def game_window(self):
+        """(창, 보이는 사각형). 없거나 최소화면 (None, None)."""
+        hwnd = maple_hwnd()
+        if not hwnd or user32.IsIconic(hwnd):
+            return None, None
+        return hwnd, arrange.visible_rect(hwnd)
+
+    def layout_plan(self):
+        """지금 설정대로 놓았을 때의 (화면, 메이플, 타이머) 사각형. 메이플이 없으면 흔한 크기로."""
+        game, rect = self.game_window()
+        area = arrange.work_area(game or self.hwnd())
+        size = rect[2:] if rect else (1368, 800)
+        maple = arrange.corner_rect(self.layout["maple"], size, area)
+        timer, _ = self.timer_rect(maple[2:], area)
+        return area, maple, timer
+
+    def timer_rect(self, game_size, area):
+        """(타이머 사각형, 메이플을 안 가리는지). 손으로 고친 적이 있으면 그 사각형."""
+        px, hwnd = self.theme.px, self.hwnd()
+        shell = arrange.visible_rect(hwnd)
+        least = [px(LIVE_LEAST[0]) + 2, px(LIVE_LEAST[1]) + 32]
+        if self.root.state() == "normal":
+            least = [px(LIVE_LEAST[0]) + shell[2] - self.root.winfo_width(),
+                     px(LIVE_LEAST[1]) + shell[3] - self.root.winfo_height()]
+        if game_size[0] > area[2] or game_size[1] > area[3]:
+            # 메이플이 화면을 꽉 채웠다: 빈 공간이 없으니 게임 위에 작게 띄운다
+            size = [px(n) for n in OVER_SIZE]
+            auto, fits = arrange.corner_rect(self.layout["timer"], size, area), False
+        else:
+            auto, fits = arrange.free_rect(
+                self.layout["maple"], self.layout["timer"], game_size, area, least)
+        self.auto_rect = list(auto)
+        custom = self.layout["custom"]
+        # 메이플 크기나 화면이 달라져 자동으로 정한 자리가 바뀌면, 예전에 고친 것은 맞지 않는다
+        if custom and custom["auto"] == list(auto):
+            return tuple(custom["rect"]), True
+        return auto, fits
+
+    def arrange_windows(self):
+        """메이플을 귀퉁이로 옮기고, 감지 중이면 타이머를 남은 자리에 맞춘다."""
+        root, running = self.root, self.engine.running
+        self.placed = None
+        if running:
+            if user32.IsIconic(self.hwnd()):
+                user32.ShowWindow(self.hwnd(), 4)  # 게임에서 포커스를 뺏지 않고 되살린다
+            elif root.state() != "normal":
+                root.state("normal")
+            self.limit_size()
+            root.update_idletasks()
+        hwnd = self.hwnd()
+        if not self.layout["on"]:
+            if running:
+                x, y, w, h = self.layout["free"] or (
+                    *self.window_rect()[:2], *(self.theme.px(n) for n in LIVE_SIZE))
+                area = arrange.work_area(hwnd)
+                w, h = min(w, area[2]), min(h, area[3])
+                self.place_timer(None, (
+                    max(area[0], min(x, area[0] + area[2] - w)),
+                    max(area[1], min(y, area[1] + area[3] - h)), w, h))
+            return
+        game, rect = self.game_window()
+        area = arrange.work_area(game or hwnd)
+        note = None
+        self.game_size = rect and rect[2:]
+        if game is None:
+            note = "메이플 창이 뜨면 그 크기에 맞춰 다시 배치합니다."
+        elif rect[2] > area[2] or rect[3] > area[3]:
+            if is_exclusive_fullscreen():
+                note = FULLSCREEN_HELP
+            elif not self.display["top"]:
+                note = "메이플이 화면을 꽉 채웁니다. 설정에서 '항상 위에 표시'를 켜 주세요."
+            else:
+                note = "메이플 위에 띄웠습니다. 끌어서 옮길 수 있습니다."
+        elif not arrange.place(game, arrange.corner_rect(self.layout["maple"], rect[2:], area)):
+            note = "메이플 창을 옮기지 못했습니다. 관리자 권한으로 켜 주세요."
+        if not running:
+            if root.state() == "normal":
+                arrange.place(hwnd, arrange.corner_rect(
+                    self.layout["timer"], arrange.visible_rect(hwnd)[2:], area))
+        else:
+            timer, fits = self.timer_rect(self.game_size or (1368, 800), area)
+            self.place_timer(self.auto_rect, timer)
+            if not fits and not note:
+                note = "남는 공간이 좁아서 타이머가 메이플을 조금 가립니다."
+        if note:
+            self.status.set(note)
+
+    def place_timer(self, auto, rect):
+        hwnd = self.hwnd()
+        arrange.place(hwnd, rect, resize=True)
+        self.root.update()  # 크기 변경을 끝낸 뒤의 실제 자리를 기억한다
+        self.placed = auto, arrange.visible_rect(hwnd)
+
+    def remember_size(self):
+        """감지 중에 손으로 바꾼 타이머 창의 크기와 자리를 기억한다."""
+        if not self.placed or self.root.state() != "normal":
+            return
+        auto, before = self.placed
+        rect = arrange.visible_rect(self.hwnd())
+        if rect == before:
+            return
+        self.placed = auto, rect
+        if auto is None:
+            self.layout["free"] = list(rect)
+        else:
+            self.layout["custom"] = {"auto": auto, "rect": list(rect)}
+        self.save_options()
+        self.refresh_dialog()
+
+    def watch_game(self):
+        """감지 중에 메이플이 새로 뜨거나 해상도가 바뀌면 다시 배치한다.
+
+        손으로 메이플을 옮긴 것은 그대로 둔다.
+        """
+        now = time.monotonic()
+        if now < self.next_watch:
+            return
+        self.next_watch = now + 1
+        if self.display["top"]:  # 게임이 자기를 맨 위로 다시 올려도 가려지지 않게
+            user32.SetWindowPos(self.hwnd(), -1, 0, 0, 0, 0, 0x13)
+        if not self.layout["on"]:
+            return
+        _, rect = self.game_window()
+        if rect and rect[2:] != self.game_size:
+            self.remember_size()
+            self.arrange_windows()
+
+    def show_layout(self):
+        if self.layout_win and self.layout_win.win.winfo_exists():
+            self.layout_win.win.lift()
+            self.layout_win.win.focus_set()
+            return
+        if self.engine.running:
+            self.remember_size()
+        self.layout_win = LayoutDialog(self)
+
+    def layout_changed(self, apply=True):
+        self.save_options()
+        if apply:
+            self.arrange_windows()
+        self.refresh_dialog()
+
+    def refresh_dialog(self):
+        if self.layout_win and self.layout_win.win.winfo_exists():
+            self.layout_win.refresh()
+
+    def pick_corner(self, who, corner):
+        """귀퉁이를 고르면 자동 배치가 켜진다. 상대가 있던 자리를 고르면 서로 맞바꾼다."""
+        layout, other = self.layout, "timer" if who == "maple" else "maple"
+        if layout[other] == corner:
+            layout[other] = layout[who]
+        layout[who] = corner
+        layout["on"] = True
+        layout["custom"] = None
+        self.layout_changed()
+
+    def set_auto_layout(self, on):
+        if self.engine.running:
+            self.remember_size()
+        self.layout["on"] = on
+        self.layout_changed(apply=on)
+        if not on and self.engine.running:  # 지금 자리는 그대로 두고 크기만 따로 기억한다
+            self.placed = None, self.window_rect()
+            self.layout["free"] = list(self.window_rect())
+            self.save_options()
+
+    def reset_layout(self):
+        self.layout["custom"] = None
+        self.layout_changed()
+
+    def close(self):
+        if self.engine.running:
+            self.remember_size()
+        self.root.destroy()
+
     def preview(self, row):
-        """소리·시각효과의 켜짐/꺼짐과 상관없이 이 줄의 알림을 보여준다."""
-        name = row.name.get().strip()
-        self.player.play_skill({
-            "name": name, "voice": row.voice.get(),
+        self.preview_skill({
+            "name": row.name.get().strip(), "voice": row.voice.get(),
             "effect_on": row.effect_on.get(), "effect": row.effect,
         })
+
+    def preview_skill(self, skill):
+        """소리·시각효과의 켜짐/꺼짐과 상관없이 이 스킬의 알림을 보여준다."""
+        name = skill["name"]
+        self.player.play_skill(skill)
         notes = []
-        if row.voice.get() and not os.path.exists(sound_path(name)):
+        if skill["voice"] and not os.path.exists(sound_path(name)):
             notes.append("보이스는 저장한 뒤에 들을 수 있습니다.")
         if name and not self.overlay.show(name):
             notes.append("글자는 메이플 창이 떠 있을 때 표시됩니다.")
@@ -1952,6 +2506,19 @@ class App:
                 if kind == "key":
                     if self.capture:
                         self.end_capture(value)
+                elif kind == "hotkey":
+                    self.press_hotkey()
+                elif kind == "launch_key":
+                    letter, error = value
+                    if error:
+                        messagebox.showerror("단축키", f"바로가기를 만들지 못했습니다.\n{error}")
+                    else:
+                        self.launch_key = letter
+                        self.save_options()
+                        self.status.set(
+                            f"바탕 화면에 바로가기를 만들었습니다. Ctrl+Alt+{letter} 로 켭니다."
+                            if letter else "실행 단축키를 뺐습니다. 바로가기는 그대로 둡니다.")
+                    self.refresh_dialog()
                 elif kind == "answered":
                     self.overlay.drop(value)
                 elif kind == "show":
@@ -1968,7 +2535,7 @@ class App:
                         self.status.set(f"{value}: 메이플 창을 찾지 못해 글자를 못 띄웠습니다.")
                     elif is_exclusive_fullscreen():
                         self.status.set(
-                            "메이플이 전체 화면이라 글자가 가려집니다. 창 모드로 바꿔 주세요."
+                            FULLSCREEN_HELP
                         )
                     elif visual == "repeat":
                         self.status.set(f"{value}: 스킬 키를 누를 때까지 글자를 띄워 둡니다.")
@@ -2005,11 +2572,8 @@ class App:
 
         self.overlay.update()
         if self.engine.running:
-            for row, value, total, ringing in zip(
-                self.rows, self.engine.remaining(), self.engine.durations(),
-                self.engine.ringing(),
-            ):
-                row.show_left(value, total, ringing)
+            self.live.update(self.engine)
+            self.watch_game()
 
 
 def relaunch_as_admin():

@@ -24,6 +24,7 @@ ACCENT_HOVER = "#ffa06c"
 ON_ACCENT = "#1d0f06"
 TINT = "#3d3a2c"  # 켜진 버튼 바탕
 URGENT = "#ffd84d"  # 5초 이하
+ALERT = "#4a4324"  # 5초 이하인 스킬 칸 바탕
 
 FAMILY = "맑은 고딕"
 WINDOW_WIDTH = 960  # 배율 100% 에서 앱 창이 차지하는 너비 (스크롤 막대·여유 포함)
@@ -204,13 +205,6 @@ class Theme:
         style.configure("Hint.TLabel", background=FIELD, foreground=FAINT, font=body)
         style.configure("Status.TLabel", foreground=MUTED, font=body)
         style.configure("Big.TLabel", font=self.font(15, "bold"))
-        # Blink: 반복 알림이 깜빡일 때 꺼진 쪽 (크기는 Urgent 와 같게)
-        for name, color in (("Idle", FAINT), ("Run", ACCENT), ("Urgent", URGENT),
-                            ("Blink", FAINT)):
-            style.configure(
-                f"{name}.Time.TLabel", background=CARD, foreground=color,
-                font=self.font(22 if name != "Idle" else 11, "bold"),
-            )
 
         # 버튼
         soft = ((RAISED, RAISED, TEXT), (HOVER, HOVER, TEXT))
@@ -228,8 +222,6 @@ class Theme:
         self._button(style, "Start.TButton", BG, (ACCENT, ACCENT, ON_ACCENT),
                      (ACCENT_HOVER, ACCENT_HOVER, ON_ACCENT), (CARD, CARD, FAINT),
                      self.font(12, "bold"), pad=(12, 10), radius=10)
-        self._button(style, "Stop.TButton", BG, (TEXT, TEXT, BG), ("#ffffff", "#ffffff", BG),
-                     (CARD, CARD, FAINT), self.font(12, "bold"), pad=(12, 10), radius=10)
         self._button(style, "Tool.TButton", BG, *soft, (CARD, CARD, FAINT), body,
                      pad=(12, 10), radius=10)
         self._button(style, "On.TButton", BG, (TINT, ACCENT, ACCENT_HOVER),
@@ -303,6 +295,11 @@ class Theme:
             ])
             style.configure(name, background=parent, foreground=TEXT, font=small)
             style.map(name, background=[], foreground=[("disabled", MUTED)])
+
+        style.configure("Horizontal.TScale", background=ACCENT, troughcolor=FIELD,
+                        bordercolor=LINE, lightcolor=ACCENT, darkcolor=ACCENT,
+                        gripcount=0, sliderlength=self.px(22))
+        style.map("Horizontal.TScale", background=[("active", ACCENT_HOVER)])
 
         # 스크롤 막대, 목록
         thumb = self.box(LINE, radius=4, stretch=(0, 200))
