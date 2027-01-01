@@ -162,6 +162,7 @@ class LiveView:
         self.form = None
         self.controls_shown = None
         self.pending = None
+        self.dismissed_at = -math.inf  # 칸을 눌러 알림을 끈 시각
         self.frame = ttk.Frame(parent)
         self.controls = ttk.Frame(self.frame)
         self.state = ttk.Label(self.controls, style="Big.TLabel", foreground=look.ACCENT,
@@ -415,7 +416,7 @@ class LiveView:
             self.click(event)
 
     def click(self, event):
-        """칸을 누르면 그 스킬의 알림을 미리 들려준다."""
+        """울리는 칸을 누르면 알림을 끄고, 아니면 그 스킬의 알림을 미리 들려준다."""
         plan, scale = getattr(self, "plan", None), self.theme.scale
         if not plan or not self.tiles:
             return
@@ -423,4 +424,9 @@ class LiveView:
         line = int(event.y / scale / (plan.height + 8))
         index = line * plan.columns + column
         if column < plan.columns and index < len(self.skills):
-            self.app.preview_skill(self.skills[index])
+            now = time.monotonic()
+            if self.app.engine.dismiss(index):
+                self.dismissed_at = now
+                self.update(self.app.engine)
+            elif now - self.dismissed_at > 0.5:  # 끄려고 두 번 눌렀을 때 소리가 나지 않게
+                self.app.preview_skill(self.skills[index])

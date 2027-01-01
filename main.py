@@ -534,7 +534,8 @@ class Engine(threading.Thread):
     """스킬별 타이머. 0초가 되면 on_done(스킬, 처음인지)를 부른다.
 
     반복 알림이 켜져 있으면(repeat() 가 True) 그 키를 다시 누를 때까지
-    REPEAT_SECONDS 마다 on_done 을 다시 부르고, 키를 누르면 on_answered(스킬)을 부른다.
+    REPEAT_SECONDS 마다 on_done 을 다시 부르고, 키를 누르거나 dismiss 하면
+    on_answered(스킬)을 부른다.
     """
 
     REPEAT_SECONDS = 2.5
@@ -578,6 +579,16 @@ class Engine(threading.Thread):
                 if self._rings[i] is not None:
                     self._rings[i] = None
                     self._on_answered(self._skills[i])
+
+    def dismiss(self, index):
+        """반복 알림을 끄고 대기 상태로 되돌린다. 알림 중이 아니었으면 False."""
+        with self._lock:
+            if index >= len(self._rings) or self._rings[index] is None:
+                return False
+            self._rings[index] = None
+            self._deadlines[index] = None
+            self._on_answered(self._skills[index])
+            return True
 
     def ringing(self):
         """스킬별로 반복 알림 중인지."""
@@ -1808,7 +1819,7 @@ class App:
         label = "소리" if name == "sound" else "글자"
         self.status.set({
             "on": f"{label} 켜짐: 0초가 되면 한 번 알립니다.",
-            "repeat": f"{label} 반복: 0초가 된 뒤 그 스킬 키를 누를 때까지 계속 알립니다.",
+            "repeat": f"{label} 반복: 0초가 된 뒤 그 스킬 키를 누르거나 칸을 클릭할 때까지 계속 알립니다.",
             "off": f"{label} 꺼짐: {label}로는 알리지 않습니다.",
         }[mode])
 
@@ -2104,7 +2115,7 @@ class App:
                 self.player.play_skill(skill)
         self.ui_queue.put(("show", (skill["name"], first)))
 
-    def _on_answered(self, skill):  # 타이머 스레드: 반복 알림 중에 키를 눌렀다
+    def _on_answered(self, skill):  # 반복 알림이 꺼졌다 (키를 눌렀거나 칸을 클릭)
         self.ui_queue.put(("answered", skill["name"]))
 
     # ----- 저장 / 시작 -----
@@ -2538,7 +2549,7 @@ class App:
                             FULLSCREEN_HELP
                         )
                     elif visual == "repeat":
-                        self.status.set(f"{value}: 스킬 키를 누를 때까지 글자를 띄워 둡니다.")
+                        self.status.set(f"{value}: 스킬 키를 누르거나 칸을 클릭할 때까지 글자를 띄워 둡니다.")
                     else:
                         self.status.set(f"{value}: 글자를 띄웠습니다.")
                 elif kind == "saved":
