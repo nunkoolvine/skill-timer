@@ -1,6 +1,7 @@
 """GitHub 에 새 버전이 있는지 확인하고 받아서 교체한다.
 
 version.txt 의 숫자가 더 크면 새 버전이다. 푸시할 때마다 1씩 올려야 한다.
+바뀐 점은 changes.txt 에 버전별로 적는다. 업데이트하기 전에 보여준다.
 exe 로 실행 중이면 저장소 대신 최신 릴리스의 exe 를 받는다. (build.py 참고)
 설정(config.json)과 만들어진 음성(sounds)은 저장소에 없으므로 건드리지 않는다.
 """
@@ -20,6 +21,7 @@ RES_DIR = os.path.dirname(os.path.abspath(__file__))  # 앱에 딸린 파일
 # 설정과 음성을 두는 곳. exe 는 딸린 파일을 임시 폴더에 풀기 때문에 둘이 다르다
 APP_DIR = os.path.dirname(sys.executable) if FROZEN else RES_DIR
 VERSION_URL = "https://raw.githubusercontent.com/nunkoolvine/skill-timer/main/version.txt"
+CHANGES_URL = "https://raw.githubusercontent.com/nunkoolvine/skill-timer/main/changes.txt"
 ZIP_URL = "https://codeload.github.com/nunkoolvine/skill-timer/zip/refs/heads/main"
 RELEASE_URL = "https://github.com/nunkoolvine/skill-timer/releases/latest/download/"
 MAX_SIZE = 100 * 1024 * 1024
@@ -50,6 +52,27 @@ def latest_version():
     if FROZEN:
         return _release_info()[0]
     return int(_get(VERSION_URL, 10))
+
+
+def changes(latest):
+    """지금 버전 다음부터 latest 까지 바뀐 점 목록. 새 버전 것이 먼저다."""
+    url = RELEASE_URL + "changes.txt" if FROZEN else CHANGES_URL
+    notes = read_changes(_get(url, 10).decode("utf-8-sig"))
+    current = local_version()
+    return [line for version in sorted(notes, reverse=True) if current < version <= latest
+            for line in notes[version]]
+
+
+def read_changes(text):
+    """changes.txt 의 내용을 {버전: [바뀐 점]} 으로."""
+    notes, version = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.isdecimal():
+            version = int(line)
+        elif line.startswith("- ") and version is not None:
+            notes.setdefault(version, []).append(line[2:].strip())
+    return notes
 
 
 def _release_info():

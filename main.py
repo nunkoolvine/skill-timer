@@ -1433,6 +1433,9 @@ class LayoutDialog:
 
 
 class App:
+    MAX_NOTES = 12  # 업데이트 창이 화면보다 길어지지 않게
+    update_notes = ()  # 새 버전에서 바뀐 점
+
     def __init__(self, root):
         self.root = root
         self.rows = []
@@ -1622,6 +1625,19 @@ class App:
         "installing": ("업데이트 중...", "On.TButton"),
     }
 
+    def update_text(self):
+        """업데이트할지 물을 때 보여줄 글. 바뀐 점을 알면 함께 적는다."""
+        text = "새 버전을 받고 앱을 다시 켭니다."
+        if self.saved is None:
+            text += "\n저장하지 않은 입력값은 사라집니다."
+        notes = self.update_notes
+        if notes:
+            shown = notes[:self.MAX_NOTES]
+            if len(notes) > len(shown):
+                shown = [*shown, f"그 밖에 {len(notes) - len(shown)}가지"]
+            text = "새로 바뀐 점\n" + "\n".join(f"• {n}" for n in shown) + "\n\n" + text
+        return text
+
     def set_update(self, state):
         self.update_state = state
         text, style = self.UPDATE_LOOKS[state]
@@ -1640,12 +1656,18 @@ class App:
         self.set_update("checking")
 
         def work():
+            notes = None
             try:
-                newer = updater.latest_version() > updater.local_version()
-                result = "available" if newer else "latest"
+                latest = updater.latest_version()
+                result = "available" if latest > updater.local_version() else "latest"
             except Exception:  # 인터넷 끊김 등. 알고 있던 상태로 되돌린다
                 result = None
-            self.ui_queue.put(("checked", (result, before, asked)))
+            if result == "available":
+                try:
+                    notes = updater.changes(latest)
+                except Exception:  # 바뀐 점을 못 받아도 업데이트는 할 수 있다
+                    pass
+            self.ui_queue.put(("checked", (result, before, asked, notes)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1658,10 +1680,7 @@ class App:
         if self.engine.running or self.busy:
             self.status.set("정지한 뒤에 업데이트할 수 있습니다.")
             return
-        text = "새 버전을 받고 앱을 다시 켭니다."
-        if self.saved is None:
-            text += "\n저장하지 않은 입력값은 사라집니다."
-        if not messagebox.askokcancel("업데이트", text, parent=self.root):
+        if not messagebox.askokcancel("업데이트", self.update_text(), parent=self.root):
             return
         self.set_update("installing")
         self.busy = True
@@ -2558,7 +2577,9 @@ class App:
                     self.status.set(message)
                     self.refresh_state()
                 elif kind == "checked":
-                    result, before, asked = value
+                    result, before, asked, notes = value
+                    if notes is not None:
+                        self.update_notes = notes
                     self.set_update(result or before)
                     if asked:
                         self.status.set({
